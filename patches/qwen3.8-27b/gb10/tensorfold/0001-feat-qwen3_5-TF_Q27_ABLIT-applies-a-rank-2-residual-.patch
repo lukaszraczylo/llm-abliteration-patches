@@ -1,0 +1,448 @@
+From 77731a4558b3b80d1dfe29c08fa547f4010002dd Mon Sep 17 00:00:00 2001
+From: Lukasz Raczylo <lukasz@raczylo.com>
+Date: Fri, 20 Nov 2026 00:08:44 +0000
+Subject: [PATCH 01/11] feat(qwen3_5): TF_Q27_ABLIT applies a rank-2 residual
+ edit after attention out and MLP down
+
+---
+ docs/environment.md                           |   2 +
+ zig/kernels/cuda/qwen35.cu                    |  34 ++++++
+ zig/src/families/qwen3_5/cuda_ablit.zig       |  53 +++++++++
+ zig/src/families/qwen3_5/cuda_ablit_edit.zig  |  69 ++++++++++++
+ .../families/qwen3_5/cuda_ablit_edit_test.zig | 104 ++++++++++++++++++
+ zig/src/families/qwen3_5/cuda_engine.zig      |   5 +
+ zig/src/families/qwen3_5/cuda_forward.zig     |   4 +
+ zig/src/families/qwen3_5/cuda_layers.zig      |   1 +
+ zig/src/families/qwen3_5/cuda_signatures.zig  |   5 +-
+ zig/src/platform/environment.zig              |   2 +
+ 10 files changed, 278 insertions(+), 1 deletion(-)
+ create mode 100644 zig/src/families/qwen3_5/cuda_ablit.zig
+ create mode 100644 zig/src/families/qwen3_5/cuda_ablit_edit.zig
+ create mode 100644 zig/src/families/qwen3_5/cuda_ablit_edit_test.zig
+
+diff --git a/docs/environment.md b/docs/environment.md
+index d2a625fb9..c10135136 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -54,6 +54,8 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_HIP_MEMORY_LIMIT_GB` | A positive finite GiB amount whose byte count fits a 64-bit size |
+ | `TF_DSPINE_WINDOW` | Qwen3.8-27B on CUDA with a DSpine `--drafter`: whole row count 16 through 8192 that narrows the drafter's sliding window; it must be at least the block (16) and at most the checkpoint's own `sliding_window`, else the drafter is refused when it opens; unset or blank keeps the checkpoint's (8192 for tencent/Qwen3.8-27B-DSpine-b16) |
+ | `TF_DRAFT_NODES` | Whole native-size nonnegative count, capped by the drafter's window; zero disables trees |
++| `TF_Q27_ABLIT` | Path of a residual-edit file for the Qwen3.5 CUDA path; unset, empty or `0` disables it (default) |
++| `TF_Q27_ABLIT_SCALE` | Decimal multiplier above 0 and at most 16 on every edit scale; default 1 |
+ | `TF_QMMF_HALF_BELOW` | Whole native-size nonnegative block count; zero disables half tiles; default 96, or two blocks per SM with `TF_QMMF_HALF_BN=1` |
+ | `TF_QMMF_HALF_BN` | Exactly `0` or `1`, read when a CUDA lane loads; default off. `1` also gives FP4, FP8 and FP8G decode calls of 16 rows or fewer the 32-column half tile, below `TF_QMMF_HALF_BELOW` blocks (default two per SM, so 340 on 170 SMs and 96 on 48). Columns split, never K, so every output keeps its bits |
+ | `TF_HY4_MEM_FLOOR_GIB` | Whole GiB of MemAvailable below which `tf-hy4-cuda-generate`'s loader stops; default 10 |
+diff --git a/zig/kernels/cuda/qwen35.cu b/zig/kernels/cuda/qwen35.cu
+index e309a302f..315f55a7a 100644
+--- a/zig/kernels/cuda/qwen35.cu
++++ b/zig/kernels/cuda/qwen35.cu
+@@ -538,6 +538,40 @@ extern "C" __global__ void tf_q35_attn_gate(Geo geo, const __nv_bfloat16* __rest
+     block_sums(done, (size_t)rows * W, XS);
+ }
+ 
++// Y[row] -= s * (q1 * <q1, y> + q2 * <q2, y>) in place; one block a row, Q the (hidden, 2) basis, S[site] the scale.
++extern "C" __global__ void tf_q35_ablit(const float* __restrict__ Q, const float* __restrict__ S, __nv_bfloat16* __restrict__ Y, int hidden, int site) {
++    __shared__ float part[2][8];
++    __shared__ float dots[2];
++    const float s = S[site];
++    if (s == 0.0f) return;
++    __nv_bfloat16* y = Y + (size_t)blockIdx.x * hidden;
++    float d1 = 0.0f, d2 = 0.0f;
++    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
++        const float v = bf(y[c]);
++        d1 = fmaf(Q[2 * c], v, d1);
++        d2 = fmaf(Q[2 * c + 1], v, d2);
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        d1 += __shfl_xor_sync(0xffffffffu, d1, o);
++        d2 += __shfl_xor_sync(0xffffffffu, d2, o);
++    }
++    if ((threadIdx.x & 31) == 0) {
++        part[0][threadIdx.x >> 5] = d1;
++        part[1][threadIdx.x >> 5] = d2;
++    }
++    __syncthreads();
++    if (threadIdx.x < 2) {
++        float t = 0.0f;
++        for (int w = 0; w < (int)(blockDim.x >> 5); w++) t += part[threadIdx.x][w];
++        dots[threadIdx.x] = t;
++    }
++    __syncthreads();
++    const float a = dots[0], b = dots[1];
++    for (int c = threadIdx.x; c < hidden; c += blockDim.x)
++        y[c] = __float2bfloat16_rn(bf(y[c]) - s * (Q[2 * c] * a + Q[2 * c + 1] * b));
++}
++
+ #include "qwen35_rows.cuh"
+ #include "qwen35_slots.cuh"
+ #include "qwen35_argmax.cuh"
+diff --git a/zig/src/families/qwen3_5/cuda_ablit.zig b/zig/src/families/qwen3_5/cuda_ablit.zig
+new file mode 100644
+index 000000000..f815c4266
+--- /dev/null
++++ b/zig/src/families/qwen3_5/cuda_ablit.zig
+@@ -0,0 +1,53 @@
++//! TF_Q27_ABLIT on the device: the edit file's basis and scales, and the kernel launch after a projection.
++const std = @import("std");
++const cuda = @import("cuda");
++const platform = @import("sys");
++const Engine = @import("cuda_engine.zig").Engine;
++const sig = @import("cuda_signatures.zig");
++const edit = @import("cuda_ablit_edit.zig");
++
++pub const State = struct {
++    q: cuda.DeviceBuffer,
++    table: cuda.DeviceBuffer, // scales a layer and site, the file's times TF_Q27_ABLIT_SCALE
++    host: []f32, // the same table: a zero scale launches nothing
++};
++
++/// Loads the edit when TF_Q27_ABLIT names a file; unset, empty or "0" leaves the engine untouched.
++pub fn open(e: *Engine, io: std.Io) !void {
++    const path = (try platform.environment.path("TF_Q27_ABLIT", platform.environment.Process.get(.{}, "TF_Q27_ABLIT"))) orelse return;
++    if (std.mem.eql(u8, std.mem.trim(u8, path, " \t"), "0")) return;
++    const mult: f32 = try platform.environment.read(f32, "TF_Q27_ABLIT_SCALE", 1.0);
++    const file = try edit.load(e.gpa, io, path, e.g.hidden, e.g.layers);
++    defer file.deinit(e.gpa);
++    const host = try e.gpa.alloc(f32, file.scales.len);
++    errdefer e.gpa.free(host);
++    for (host, file.scales) |*h, s| h.* = s * mult;
++    var q = try cuda.DeviceBuffer.fromHost(e.d, std.mem.sliceAsBytes(file.q));
++    errdefer q.free();
++    var table = try cuda.DeviceBuffer.fromHost(e.d, std.mem.sliceAsBytes(host));
++    errdefer table.free();
++    e.ablit = .{ .q = q, .table = table, .host = host };
++    std.debug.print("info: residual edit {s}, scale x{d}\n", .{ path, mult });
++}
++
++pub fn close(e: *Engine) void {
++    if (e.ablit) |*s| {
++        s.q.free();
++        s.table.free();
++        e.gpa.free(s.host);
++    }
++    e.ablit = null;
++}
++
++/// The `rows` rows of bf16 hidden values at `y`, a layer's projection output; `which` 0 is the attention out, 1 the MLP down.
++pub fn apply(e: *Engine, layer: usize, which: usize, y: u64, rows: usize) !void {
++    const s = e.ablit orelse return;
++    const site = layer * edit.sites + which;
++    if (rows == 0 or s.host[site] == 0) return;
++    try launch(e, e.fns.ablit, sig.ablit, .{ rows, 1, 1 }, .{ 256, 1, 1 }, .{ s.q.ptr, s.table.ptr, y, @as(c_int, @intCast(e.g.hidden)), @as(c_int, @intCast(site)) });
++}
++
++fn launch(e: *Engine, f: cuda.Function, comptime s: sig.Sig, grid: [3]usize, block: [3]usize, args: anytype) !void {
++    sig.check(s, @TypeOf(args));
++    return e.run(f, grid, block, args);
++}
+diff --git a/zig/src/families/qwen3_5/cuda_ablit_edit.zig b/zig/src/families/qwen3_5/cuda_ablit_edit.zig
+new file mode 100644
+index 000000000..72e42ed3d
+--- /dev/null
++++ b/zig/src/families/qwen3_5/cuda_ablit_edit.zig
+@@ -0,0 +1,69 @@
++//! The residual edit file (TF_Q27_ABLIT): an orthonormal rank-2 basis and a scale per layer and site.
++const std = @import("std");
++
++pub const magic = "TFQ27A01";
++pub const header_bytes = 16;
++/// Per layer: column 0 is the attention out projection, column 1 the MLP down projection.
++pub const sites = 2;
++pub const ortho_tol = 1e-4;
++
++pub const Error = error{ BadSize, BadMagic, BadShape, NotFinite, BadScale, NotOrthonormal, OutOfMemory };
++
++pub const Edit = struct {
++    q: []f32, // hidden rows of (q1, q2)
++    scales: []f32, // layers rows of `sites`
++
++    pub fn deinit(e: Edit, gpa: std.mem.Allocator) void {
++        gpa.free(e.q);
++        gpa.free(e.scales);
++    }
++};
++
++fn f32At(bytes: []const u8, at: usize) f32 {
++    return @bitCast(std.mem.readInt(u32, bytes[at..][0..4], .little));
++}
++
++pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, hidden: usize, layers: usize) Error!Edit {
++    if (bytes.len < header_bytes) return error.BadSize;
++    if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.BadMagic;
++    if (std.mem.readInt(u32, bytes[8..12], .little) != hidden or std.mem.readInt(u32, bytes[12..16], .little) != layers) return error.BadShape;
++    const nq = hidden * 2;
++    const ns = layers * sites;
++    if (bytes.len != header_bytes + 4 * (nq + ns)) return error.BadSize;
++    const q = try gpa.alloc(f32, nq);
++    errdefer gpa.free(q);
++    const scales = try gpa.alloc(f32, ns);
++    errdefer gpa.free(scales);
++    for (q, 0..) |*v, i| {
++        v.* = f32At(bytes, header_bytes + 4 * i);
++        if (!std.math.isFinite(v.*)) return error.NotFinite;
++    }
++    for (scales, 0..) |*v, i| {
++        v.* = f32At(bytes, header_bytes + 4 * (nq + i));
++        if (!std.math.isFinite(v.*)) return error.NotFinite;
++        if (v.* < 0 or v.* > 1) return error.BadScale;
++    }
++    var n1: f64 = 0;
++    var n2: f64 = 0;
++    var dot: f64 = 0;
++    for (0..hidden) |c| {
++        const a: f64 = q[2 * c];
++        const b: f64 = q[2 * c + 1];
++        n1 += a * a;
++        n2 += b * b;
++        dot += a * b;
++    }
++    if (@abs(n1 - 1) > ortho_tol or @abs(n2 - 1) > ortho_tol or @abs(dot) > ortho_tol) return error.NotOrthonormal;
++    return .{ .q = q, .scales = scales };
++}
++
++pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8, hidden: usize, layers: usize) !Edit {
++    const max = header_bytes + 4 * (hidden * 2 + layers * sites);
++    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max + 1));
++    defer gpa.free(bytes);
++    return parse(gpa, bytes, hidden, layers);
++}
++
++test {
++    _ = @import("cuda_ablit_edit_test.zig");
++}
+diff --git a/zig/src/families/qwen3_5/cuda_ablit_edit_test.zig b/zig/src/families/qwen3_5/cuda_ablit_edit_test.zig
+new file mode 100644
+index 000000000..ce1c5b65e
+--- /dev/null
++++ b/zig/src/families/qwen3_5/cuda_ablit_edit_test.zig
+@@ -0,0 +1,104 @@
++//! The edit file's loader refuses every malformed file before a byte reaches the device.
++const std = @import("std");
++const edit = @import("cuda_ablit_edit.zig");
++const t = std.testing;
++const a = t.allocator;
++
++const hidden = 8;
++const layers = 3;
++
++/// Basis rows (e_0, e_1) scaled by `gain`, scales ramping 0, 0.5, 1 per site pair.
++fn build(gain: f32) ![]u8 {
++    const n = edit.header_bytes + 4 * (hidden * 2 + layers * edit.sites);
++    const out = try a.alloc(u8, n);
++    @memcpy(out[0..8], edit.magic);
++    std.mem.writeInt(u32, out[8..12], hidden, .little);
++    std.mem.writeInt(u32, out[12..16], layers, .little);
++    var at: usize = edit.header_bytes;
++    for (0..hidden) |c| {
++        const q1: f32 = if (c == 0) gain else 0;
++        const q2: f32 = if (c == 1) gain else 0;
++        for ([_]f32{ q1, q2 }) |v| {
++            std.mem.writeInt(u32, out[at..][0..4], @bitCast(v), .little);
++            at += 4;
++        }
++    }
++    for (0..layers * edit.sites) |i| {
++        const v: f32 = @as(f32, @floatFromInt(i % 3)) * 0.5;
++        std.mem.writeInt(u32, out[at..][0..4], @bitCast(v), .little);
++        at += 4;
++    }
++    return out;
++}
++
++fn put(bytes: []u8, at: usize, v: f32) void {
++    std.mem.writeInt(u32, bytes[at..][0..4], @bitCast(v), .little);
++}
++
++test "ablit edit: a valid file loads its basis and scales" {
++    const bytes = try build(1);
++    defer a.free(bytes);
++    const e = try edit.parse(a, bytes, hidden, layers);
++    defer e.deinit(a);
++    try t.expectEqual(@as(usize, hidden * 2), e.q.len);
++    try t.expectEqual(@as(f32, 1), e.q[0]);
++    try t.expectEqual(@as(f32, 1), e.q[3]);
++    try t.expectEqual(@as(usize, layers * edit.sites), e.scales.len);
++    try t.expectEqual(@as(f32, 0.5), e.scales[1]);
++}
++
++test "ablit edit: wrong magic, shape and size are refused" {
++    const bytes = try build(1);
++    defer a.free(bytes);
++    bytes[0] = 'X';
++    try t.expectError(error.BadMagic, edit.parse(a, bytes, hidden, layers));
++    bytes[0] = 'T';
++    try t.expectError(error.BadShape, edit.parse(a, bytes, hidden + 1, layers));
++    try t.expectError(error.BadShape, edit.parse(a, bytes, hidden, layers + 1));
++    try t.expectError(error.BadSize, edit.parse(a, bytes[0 .. bytes.len - 1], hidden, layers));
++    try t.expectError(error.BadSize, edit.parse(a, bytes[0..8], hidden, layers));
++}
++
++test "ablit edit: a non-orthonormal basis is refused" {
++    const bytes = try build(1.01);
++    defer a.free(bytes);
++    try t.expectError(error.NotOrthonormal, edit.parse(a, bytes, hidden, layers));
++    const skew = try build(1);
++    defer a.free(skew);
++    put(skew, edit.header_bytes + 4 * 3, 0.5); // q2 row 0 overlaps q1
++    try t.expectError(error.NotOrthonormal, edit.parse(a, skew, hidden, layers));
++}
++
++test "ablit edit: NaN, infinity and out-of-range scales are refused" {
++    const bytes = try build(1);
++    defer a.free(bytes);
++    put(bytes, edit.header_bytes + 4 * 5, std.math.nan(f32));
++    try t.expectError(error.NotFinite, edit.parse(a, bytes, hidden, layers));
++    put(bytes, edit.header_bytes + 4 * 5, std.math.inf(f32));
++    try t.expectError(error.NotFinite, edit.parse(a, bytes, hidden, layers));
++    put(bytes, edit.header_bytes + 4 * 5, 0);
++    const scale_at = edit.header_bytes + 4 * hidden * 2;
++    put(bytes, scale_at, 1.5);
++    try t.expectError(error.BadScale, edit.parse(a, bytes, hidden, layers));
++    put(bytes, scale_at, -0.1);
++    try t.expectError(error.BadScale, edit.parse(a, bytes, hidden, layers));
++    put(bytes, scale_at, std.math.nan(f32));
++    try t.expectError(error.NotFinite, edit.parse(a, bytes, hidden, layers));
++}
++
++test "ablit edit: a file on disk loads and a missing one errors" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const bytes = try build(1);
++    defer a.free(bytes);
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "e.bin", .data = bytes });
++    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(root);
++    const path = try std.fs.path.join(a, &.{ root, "e.bin" });
++    defer a.free(path);
++    const e = try edit.load(a, t.io, path, hidden, layers);
++    e.deinit(a);
++    const missing = try std.fs.path.join(a, &.{ root, "none.bin" });
++    defer a.free(missing);
++    try t.expectError(error.FileNotFound, edit.load(a, t.io, missing, hidden, layers));
++}
+diff --git a/zig/src/families/qwen3_5/cuda_engine.zig b/zig/src/families/qwen3_5/cuda_engine.zig
+index 201eae4af..a41a4fdcd 100644
+--- a/zig/src/families/qwen3_5/cuda_engine.zig
++++ b/zig/src/families/qwen3_5/cuda_engine.zig
+@@ -82,6 +82,7 @@ pub const Engine = struct {
+     attention_all_rows: bool = false, // exact opt-in all-length BF16 rows for multi-row decode windows
+     rope_table: u64 = 0, // YaRN's attention factor and 32 frequencies on the device (cuda_rope.zig); 0: plain rope
+     rope_buf: ?cuda.DeviceBuffer = null, // the table's buffer (cuda_rope_table.zig)
++    ablit: ?@import("cuda_ablit.zig").State = null, // TF_Q27_ABLIT's basis and scales on the device
+     fp8: Kv8,
+     prompt_attn: @import("cuda_prompt.zig").Fns, // a prompt chunk's attention tiles and delta-rule chain
+     int8: @import("cuda_prompt_int8.zig").State = .{}, // prompt projections with int8 activations, when on
+@@ -209,6 +210,7 @@ pub const Engine = struct {
+         e.attention_all_rows = try @import("cuda_attention.zig").allRows();
+         e.rope_table = 0; // plain rope until cuda_rope.zig uploads a YaRN table (the engine starts undefined)
+         e.rope_buf = null;
++        e.ablit = null;
+         e.window_rows = most_window;
+         e.arena_at = 0;
+         e.scratch_buf = null;
+@@ -219,6 +221,8 @@ pub const Engine = struct {
+         e.graphs = .empty;
+         try @import("cuda_rope_table.zig").set(e, g.rope); // a YaRN config's table, before any weight or forward
+         errdefer @import("cuda_rope_table.zig").free(e);
++        try @import("cuda_ablit.zig").open(e, io);
++        errdefer @import("cuda_ablit.zig").close(e);
+         e.penalties = .{};
+         e.rec_scratch = recurrent.Pool.init(gpa, @intFromPtr(e));
+         e.n_taps = 0;
+@@ -318,6 +322,7 @@ pub const Engine = struct {
+     pub fn deinit(e: *Engine) void {
+         recurrent.shutdown(e);
+         @import("cuda_rope_table.zig").free(e);
++        @import("cuda_ablit.zig").close(e);
+         if (e.kit) |k| k.deinit(e.gpa);
+         e.pockets.deinit();
+         var it = e.graphs.valueIterator();
+diff --git a/zig/src/families/qwen3_5/cuda_forward.zig b/zig/src/families/qwen3_5/cuda_forward.zig
+index 16c014827..0b1163dec 100644
+--- a/zig/src/families/qwen3_5/cuda_forward.zig
++++ b/zig/src/families/qwen3_5/cuda_forward.zig
+@@ -6,6 +6,7 @@ const cuda = @import("cuda");
+ const sig = @import("cuda_signatures.zig");
+ const attention = @import("cuda_attention.zig");
+ const hooks = @import("cuda_learn_hooks.zig");
++const ablit = @import("cuda_ablit.zig");
+ const geometry = @import("cuda_geometry.zig");
+ const modelopt = @import("cuda_modelopt.zig");
+ const head_dim = geometry.head_dim;
+@@ -103,6 +104,7 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
+                 if (prompt and nseg == 1) try @import("cuda_prompt.zig").delta(e, di, total) else try e.deltaScan(record, shape.slots, nseg, layer);
+                 try e.runPdl(e.fns.gdn_post, .{ 1, g.v_heads, total }, .{ 32, 1, 1 }, .{ geo, e.y, e.z, m.norm, g.eps, e.mix, t_params, sums });
+                 try e.projAgain(m.out, e.mix, e.r, total, prompt);
++                try ablit.apply(e, i, 0, e.r, total);
+                 di += 1;
+             },
+             .attention => |m| {
+@@ -146,6 +148,7 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
+                 try launchPdl(e, e.fns.attn_gate, sig.attn_gate, gate_grid, .{ 256, 1, 1 }, gate_args);
+                 if (e.learning) |k| try k.gated(i, e.mix, total);
+                 try e.projAgain(m.o, mix0, e.r + t0 * g.hidden * 2, rows, prompt);
++                try ablit.apply(e, i, 0, e.r + t0 * g.hidden * 2, rows);
+                 ai += 1;
+             },
+         }
+@@ -172,6 +175,7 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
+                 const act_args = .{ e.gate, e.up, e.act, n, rp, @as(c_int, @intCast(g.intermediate)), sums };
+                 if (!paired) try e.run(e.fns.mlp_act, .{ (rows * g.intermediate + 1023) / 1024, 1, 1 }, .{ 256, 1, 1 }, act_args);
+                 try e.projAgain(m.down, e.act, r0, rows, prompt);
++                try ablit.apply(e, i, 1, r0, rows);
+                 if (e.mlp) |k| try k.f(k.ctx, i, e.x, e.r, total, e.taught) else try e.pockets.add(e.stream, i, e.x, e.r, total, e.taught);
+             },
+             .moe => |m| try e.routedRows(m.router, m.experts, x0, r0, rows, promptMoe(prompt, rows), rp),
+diff --git a/zig/src/families/qwen3_5/cuda_layers.zig b/zig/src/families/qwen3_5/cuda_layers.zig
+index 584954759..40c8bf86f 100644
+--- a/zig/src/families/qwen3_5/cuda_layers.zig
++++ b/zig/src/families/qwen3_5/cuda_layers.zig
+@@ -68,6 +68,7 @@ pub const Fns = struct {
+     attn_rows_whole: cuda.Function,
+     attn_merge: cuda.Function,
+     attn_gate: cuda.Function,
++    ablit: cuda.Function,
+     mlp_act: cuda.Function,
+     argmax: cuda.Function,
+     argmax_slices: cuda.Function,
+diff --git a/zig/src/families/qwen3_5/cuda_signatures.zig b/zig/src/families/qwen3_5/cuda_signatures.zig
+index 1631cceff..47522a91b 100644
+--- a/zig/src/families/qwen3_5/cuda_signatures.zig
++++ b/zig/src/families/qwen3_5/cuda_signatures.zig
+@@ -44,6 +44,9 @@ pub const attn_merge = Sig{ .name = "attn_merge", .handle = "e.fns.attn_merge",
+ /// The gate: the attention's outputs through the second half of each query head's q_proj rows.
+ pub const attn_gate = Sig{ .name = "attn_gate", .handle = "e.fns.attn_gate", .symbol = "tf_q35_attn_gate", .params = &.{ .geo, .ptr, .ptr, .ptr, .i32, .ptr, .ptr } };
+ 
++/// The residual edit: a projection output's rows less their rank-2 component, in place.
++pub const ablit = Sig{ .name = "ablit", .handle = "e.fns.ablit", .symbol = "tf_q35_ablit", .params = &.{ .ptr, .ptr, .ptr, .i32, .i32 } };
++
+ /// The rope: the queries rotated in place, the keys rotated and the values copied into the cache.
+ pub const rope = Sig{ .name = "rope", .handle = "e.fns.rope", .symbol = "tf_q35_rope", .params = &.{ .geo, .ptr, .ptr, .ptr, .ptr, .ptr, .ptr, .i32, .ptr, .ptr, .ptr } };
+ 
+@@ -60,7 +63,7 @@ pub const draft_merge = Sig{ .name = "draft_merge", .handle = "d.fns.attn_merge"
+ pub const attn_rows8_mt2 = Sig{ .name = "attn_rows8_mt2", .handle = "e.mt2.paged", .symbol = "tf_q35_attn_rows8_mt2", .params = attn_rows8.params };
+ pub const attn_rows8_mt2_whole = Sig{ .name = "attn_rows8_mt2_whole", .handle = "e.mt2.whole", .symbol = "tf_q35_attn_rows8_mt2_whole", .params = attn_rows8.params };
+ 
+-pub const all = [_]Sig{ attn_rows8_mt2, attn_rows8_mt2_whole, attn_partial, attn_partial8, attn_rows, attn_rows8, attn_merge, attn_gate, rope, rope8, draft_partial, draft_merge, attn_partial_whole, attn_partial8_whole, attn_rows_whole, attn_rows8_whole, attn_rows_join, attn_rows8_join };
++pub const all = [_]Sig{ attn_rows8_mt2, attn_rows8_mt2_whole, attn_partial, attn_partial8, attn_rows, attn_rows8, attn_merge, attn_gate, ablit, rope, rope8, draft_partial, draft_merge, attn_partial_whole, attn_partial8_whole, attn_rows_whole, attn_rows8_whole, attn_rows_join, attn_rows8_join };
+ 
+ /// The list a launch site's handle names, if the table holds one.
+ pub fn byHandle(handle: []const u8) ?Sig {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index f56ec64ca..089eff4b3 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -76,6 +76,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_MTP_DRAFTS", .scope = .cuda, .also = .metal, .kind = .u32, .forms = "a whole number from 0 to 4294967295 (clamped to the drafter's window)" },
+     .{ .name = "TF_DSPINE_WINDOW", .scope = .cuda, .kind = .size, .min = 16, .max = 8192, .forms = "a whole row count from 16 to 8192, at most the DSpine drafter's own sliding_window" },
+     .{ .name = "TF_DRAFT_NODES", .scope = .cuda, .kind = .size, .forms = "a whole nonnegative native-size node count (capped by the drafter's window)" },
++    .{ .name = "TF_Q27_ABLIT", .scope = .cuda, .kind = .path, .forms = "a residual-edit file path without control characters (empty or 0 disables)" },
++    .{ .name = "TF_Q27_ABLIT_SCALE", .scope = .cuda, .kind = .positive_real, .trim = " \t", .max = 16, .forms = "a decimal multiplier above 0 and at most 16 for every edit scale (default 1)" },
+     .{ .name = "TF_QMMF_HALF_BELOW", .scope = .cuda, .kind = .size, .forms = "a whole nonnegative native-size block count (0 disables half tiles)" },
+     .{ .name = "TF_QMMF_HALF_BN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 adds FP4, FP8 and FP8G half tiles below two blocks an SM; default 0)" },
+     .{ .name = "TF_HY4_MEM_FLOOR_GIB", .scope = .cuda, .kind = .size, .forms = "whole GiB of MemAvailable below which the Hy4-flash CUDA loader stops (default 10)" },
+-- 
+2.56.1
+

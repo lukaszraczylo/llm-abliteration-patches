@@ -1,0 +1,177 @@
+From 78c060669e6c3619e455af7eba5aae3e5bf6d0db Mon Sep 17 00:00:00 2001
+From: Lukasz Raczylo <lukasz@raczylo.com>
+Date: Sat, 21 Nov 2026 13:34:14 +0000
+Subject: [PATCH 34/78] feat(inkling2): apply the abliteration edit at every
+ attention output
+
+Ctx.init opens TF_INK2_ABLIT and keeps the state. attn_visit.run applies the edit to its wo_ud output through Ctx.ablit_hook on every visit of every pass, for prompt rows and decode rows. With the variable unset, empty or 0, the engine launches no extra kernel.
+
+GPU, dev pod, same build flags:
+- Edit off: decode (24 steps, 48 visits) and prefill (300 ids, chunk 128, 3 decode steps) outputs are bit-identical to the commit before this one, with the variable unset, set to 0 and empty.
+- Edit on: the 24-step teacher-forced decode gate passes, 3456 rows, 0 failing.
+---
+ CHANGELOG.md                             |  2 ++
+ zig/src/families/inkling2/attn_visit.zig | 44 ++++++++++++++++++++++++
+ zig/src/families/inkling2/check_main.zig |  4 +--
+ zig/src/families/inkling2/engine.zig     | 17 ++++++++-
+ 4 files changed, 64 insertions(+), 3 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index ea07a90a0a..f04366fdda 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
+ 
+ ## Unreleased
+ 
++- Inkling 2: the engine opens `TF_INK2_ABLIT` at start (`Ctx.init`) and `attn_visit.run` applies the residual edit to its `wo_ud` output on every visit of every pass, for prompt rows and decode rows alike, through the `Ctx.ablit_hook` seam; with the variable unset, empty or `0` no kernel is launched and the outputs are bit-identical to a build without the edit.
++
+ - Inkling 2: chunked prefill runs a prompt through the 48 visits of Inkling 2 Mini `chunk_rows` rows at a time (`prefill.run`, default 512): the decode forward is now row-batched (`decode.forward`, `decode.step` is its one-row case), the attention, short convs, MoE, mixes and controllers take the chunk's rows, and the KV caches and conv states carry over from chunk to chunk, so decode goes on after the prompt as after a token-by-token run; the head runs on the last row only. `tf-ink2-check prefill` writes the reference's all-rows layout for a gate, and `greedy` now prefills its prompts in chunks.
+ 
+ - Inkling 2: the output head of Inkling 2 Mini: `head.logits` multiplies the final-normed bf16 head input by the first `unpadded_vocab_size` rows of `unembed.weight` into fp32 logits and applies the logit softcap in fp32, `head.argmax` picks the first index of the largest logit, the decode teacher can also replace the head input after the last visit, `tf-ink2-check decode --visits 0-47` writes `step<s>/logits.f32` and the device pick, and `tf-ink2-check greedy` feeds prompts one token at a time and picks tokens greedily (refs #3476). Thanks to @ajensenwaud.
+diff --git a/zig/src/families/inkling2/attn_visit.zig b/zig/src/families/inkling2/attn_visit.zig
+index 281f9411c4..1cf35f1ac4 100644
+--- a/zig/src/families/inkling2/attn_visit.zig
++++ b/zig/src/families/inkling2/attn_visit.zig
+@@ -4,11 +4,13 @@ const std = @import("std");
+ const builtin = @import("builtin");
+ const cuda = @import("cuda");
+ const cache_mod = @import("cache.zig");
++const ablit = @import("ablit.zig");
+ const config = @import("config.zig");
+ const engine = @import("engine.zig");
+ const kernels = @import("kernels.zig");
+ const loop_kernels = @import("loop_kernels.zig");
+ const ops = @import("ops.zig");
++const plan = @import("plan.zig");
+ const visits = @import("visits.zig");
+ const weights = @import("weights.zig");
+ 
+@@ -136,6 +138,12 @@ pub fn run(c: *engine.Ctx, s: cuda.Stream, v: visits.Visit, lw: *const weights.L
+     try kernels.relTable(&c.attn, s, call, r.rel, lw.rel_logits_proj.ptr, r.table);
+     try kernels.attend(&c.attn, s, call, layer, g.stride, g.slots(), r.q, kv, r.table, r.part_o, r.part_ml, r.sink, r.gate, r.out);
+     try linear(c, s, r.out, lw.wo_ud, rows, g.hidden, q_dim, out);
++    try applyEdit(c, s, v.layer, out, rows);
++}
++
++/// The residual edit of every visit's output, passes and prompt rows alike, when the engine holds one.
++fn applyEdit(c: *const engine.Ctx, s: cuda.Stream, layer: u32, out: u64, rows: usize) !void {
++    if (c.ablit) |*st| try c.ablit_hook(&c.loop, st, s, layer, out, rows, c.scratch.geometry.hidden);
+ }
+ 
+ const ts = std.testing;
+@@ -187,3 +195,39 @@ test "weight shapes are checked" {
+     missing.ptr = 0;
+     try ts.expectError(error.WeightShape, shaped(missing, "x", &.{ 3072, 2304 }));
+ }
++
++const Recorded = struct {
++    var layers: [visits.max_visits]u32 = undefined;
++    var rows: [visits.max_visits]usize = undefined;
++    var n: usize = 0;
++
++    fn hook(_: *const loop_kernels.Kernels, _: *const ablit.State, _: cuda.Stream, layer: u32, _: u64, rows_: usize, _: u32) anyerror!void {
++        layers[n] = layer;
++        rows[n] = rows_;
++        n += 1;
++    }
++};
++
++test "attention output edit is applied once per visit" {
++    var why: config.Why = .{};
++    const cfg = try config.parse(ts.allocator, config_test.mini, &why);
++    const prec: [config.max_layers]plan.Precision = @splat(.nvfp4);
++    const p = try plan.build(&cfg.text, prec[0..cfg.text.layers]);
++    const sched = try visits.build(&cfg, &p);
++    var c: engine.Ctx = undefined;
++    c.scratch.geometry.hidden = 2304;
++    c.ablit = @as(ablit.State, undefined);
++    c.ablit_hook = Recorded.hook;
++    var d: cuda.Driver = undefined;
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    Recorded.n = 0;
++    for (sched.visits[0..sched.n]) |v| try applyEdit(&c, s, v.layer, 0, 7);
++    try ts.expectEqual(@as(usize, 48), Recorded.n);
++    for (sched.visits[0..sched.n], Recorded.layers[0..Recorded.n], Recorded.rows[0..Recorded.n]) |v, l, r| {
++        try ts.expectEqual(v.layer, l);
++        try ts.expectEqual(@as(usize, 7), r);
++    }
++    c.ablit = null;
++    for (sched.visits[0..sched.n]) |v| try applyEdit(&c, s, v.layer, 0, 7);
++    try ts.expectEqual(@as(usize, 48), Recorded.n);
++}
+diff --git a/zig/src/families/inkling2/check_main.zig b/zig/src/families/inkling2/check_main.zig
+index b0aea753cc..8f6a55aa30 100644
+--- a/zig/src/families/inkling2/check_main.zig
++++ b/zig/src/families/inkling2/check_main.zig
+@@ -609,7 +609,7 @@ fn attnTrace(init: std.process.Init, a: Args, in: []const u8, out: []const u8) !
+     var cache = try ink2.cache.Cache.init(ctx.d, &sched, &w.cfg.text, co);
+     defer cache.deinit();
+     var c: ink2.engine.Ctx = undefined;
+-    try c.init(ctx.d, &w, sched, &cache, co);
++    try c.init(gpa, io, ctx.d, &w, sched, &cache, co);
+     defer c.deinit();
+ 
+     const in_dir = try std.Io.Dir.cwd().openDir(io, in, .{});
+@@ -935,7 +935,7 @@ const Session = struct {
+         const co: ink2.cache.Options = .{ .context = dev_context, .streams = 1, .chunk_rows = chunk_rows };
+         s.cache = try ink2.cache.Cache.init(s.ctx.d, &s.sched, &s.w.cfg.text, co);
+         errdefer s.cache.deinit();
+-        try s.c.init(s.ctx.d, &s.w, s.sched, &s.cache, co);
++        try s.c.init(gpa, io, s.ctx.d, &s.w, s.sched, &s.cache, co);
+     }
+ 
+     fn deinit(s: *Session) void {
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index a927d93c00..8e1524941a 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -1,6 +1,7 @@
+ //! Device context of Inkling 2 Mini's engine: the kernel images, the visit caches and the attention scratch.
+ const std = @import("std");
+ const cuda = @import("cuda");
++const ablit = @import("ablit.zig");
+ const bank = @import("bank.zig");
+ const cache_mod = @import("cache.zig");
+ const config = @import("config.zig");
+@@ -213,6 +214,13 @@ pub const Flow = struct {
+     }
+ };
+ 
++/// The residual edit launch of one attention output; a test swaps it for a recorder.
++pub const AblitHook = *const fn (*const loop_kernels.Kernels, *const ablit.State, cuda.Stream, u32, u64, usize, u32) anyerror!void;
++
++fn applyAblit(k: *const loop_kernels.Kernels, st: *const ablit.State, s: cuda.Stream, layer: u32, y: u64, rows: usize, hidden: u32) anyerror!void {
++    return ablit.apply(k, st, s, layer, y, rows, hidden);
++}
++
+ /// What the engine's visits run against. Initialised in place: `env` points into it, so it never moves.
+ pub const Ctx = struct {
+     d: *const cuda.Driver,
+@@ -228,8 +236,11 @@ pub const Ctx = struct {
+     scratch: Scratch,
+     flow: Flow,
+     moe_sc: moe.Scratch,
++    gpa: std.mem.Allocator,
++    ablit: ?ablit.State, // TF_INK2_ABLIT: null leaves every visit unedited
++    ablit_hook: AblitHook,
+ 
+-    pub fn init(c: *Ctx, d: *const cuda.Driver, w: *const weights.Weights, sched: visits.Schedule, cache: *Cache, o: cache_mod.Options) !void {
++    pub fn init(c: *Ctx, gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, w: *const weights.Weights, sched: visits.Schedule, cache: *Cache, o: cache_mod.Options) !void {
+         const g = try Geometry.of(&w.cfg.text, o);
+         c.d = d;
+         c.text = w.cfg.text;
+@@ -251,9 +262,13 @@ pub const Ctx = struct {
+         c.moe_sc = try moe.Scratch.init(d, g.max_rows);
+         errdefer c.moe_sc.deinit();
+         c.env = .{ .driver = d, .loop = &c.loop, .ops = &c.ops };
++        c.gpa = gpa;
++        c.ablit_hook = applyAblit;
++        c.ablit = try ablit.open(gpa, io, d, g.hidden, c.text.layers);
+     }
+ 
+     pub fn deinit(c: *Ctx) void {
++        if (c.ablit) |*st| ablit.close(st, c.gpa);
+         c.moe_sc.deinit();
+         c.flow.deinit();
+         c.scratch.deinit();

@@ -1,0 +1,645 @@
+diff --git a/src/tensorfold/cuda/exl3/experts.py b/src/tensorfold/cuda/exl3/experts.py
+index 8676ebf..644a774 100644
+--- a/src/tensorfold/cuda/exl3/experts.py
++++ b/src/tensorfold/cuda/exl3/experts.py
+@@ -330,7 +330,8 @@ def routed(x: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor | None, ex: Ex
+            out: torch.Tensor | None, R: int, limit: float = math.inf, act_mode: int = ACT_F32,
+            group: bool = True, prompt: bool | None = None, add: torch.Tensor | None = None,
+            kernel: str | None = None, decode: str | None = None,
+-           before_down: torch.cuda.Event | None = None, shared_slot: int | None = None) -> torch.Tensor:
++           before_down: torch.cuda.Event | None = None, shared_slot: int | None = None, keep_y: bool = False,
++           shexp_out: torch.Tensor | None = None) -> torch.Tensor:
+     """Routed experts of R rows (picks >= E skipped): Y per slot, or ``out`` = the wts-weighted sum when ``wts`` (plus
+     ``add`` [R, D] fp32 added last, in the same launch, when given).
+ 
+@@ -346,12 +347,19 @@ def routed(x: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor | None, ex: Ex
+     ``before_down``: an event the launches wait for before the ones that read the per-slot outputs of slots this call
+     does not compute (picks >= E, whose y the caller writes into ``s.y``, e.g. from another stream): the fused decode
+     waits just before its down launch, every other path before its first launch.
++
++    ``keep_y``: the fused decode keeps the per-slot outputs ``s.y`` in L2 after the combine (no discard), for a caller
++    that reads them afterwards. ``shexp_out`` [R, D] fp32 (prompt chunks, whose per-slot outputs are not kept; needs
++    ``wts``): also receives the last slot's (the shared expert's) weighted output, a second combine of the same partials
++    over that slot's weight alone.
+     """
+ 
+     ext = _ext()
+     D, I, E = ex.dims, ex.width, ex.count
+     slots = s.slots
+     P = R * slots
++    if shexp_out is not None and wts is None:
++        raise ValueError("shexp_out needs the routing weights")
+     if R > s.rows:
+         raise ValueError(f"{R} rows but the scratch holds {s.rows}")
+     ids, members = s.window(R)
+@@ -361,7 +369,8 @@ def routed(x: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor | None, ex: Ex
+             and getattr(s, "cnt_gu", None) is not None and s.y is not None
+             and tuple(s.cfg_gu[:2]) == (8, 4) and tuple(s.cfg_d[:3]) == (8, 4, 1) and I % 128 == 0 and D % 128 == 0
+             and slots <= 32 and R <= 128 and x.stride(1) == 1):
+-        return _routed_fused(ext, x, pick, wts, ex, s, out, R, ids, members, limit, act_mode, add, before_down)
++        return _routed_fused(ext, x, pick, wts, ex, s, out, R, ids, members, limit, act_mode, add, before_down,
++                             DECODE_DISCARD and not keep_y)
+     if before_down is not None:
+         torch.cuda.current_stream().wait_event(before_down)
+     fast = chunk and (PROMPT if prompt is None else prompt) and all(
+@@ -476,6 +485,10 @@ def routed(x: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor | None, ex: Ex
+         ext.grouped_down3(s.xd, ex.down_ptr, ex.down_k2, ids, s.count, members, ex.svh_d, wts, yb, I, D, P, slots,
+                           ex.cb, ex.k2_d[0], ex.k2_d[1])
+         ext.combine_y(yb, pick, s.no_y if add is None else add, out, R, D, slots, E, int(add is not None))
++        if shexp_out is not None:
++            only = pick.clone()
++            only[:, :-1] = E                                     # the routed slots skipped
++            ext.combine_y(yb, only, s.no_y, shexp_out, R, D, slots, E, 0)
+         return out
+     if mma2:
+         ext.grouped_mma2(s.xd, s.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, ids, s.count, members, s.z, 1,
+@@ -507,10 +520,15 @@ def routed(x: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor | None, ex: Ex
+     # chunk leaves the per-slot outputs unwritten (453 MB a layer at 2,048 rows that nothing reads)
+     ext.down_combine(s.z, pick, ex.svh_d, s.no_y if fast else s.y, wts, s.no_y if add is None else add, out, R, P, D,
+                      dsk, slots, E, 0 if fast else 1, int(add is not None))
++    if shexp_out is not None:
++        only = torch.zeros_like(wts)
++        only[:, -1] = wts[:, -1]
++        ext.down_combine(s.z, pick, ex.svh_d, s.no_y, only, s.no_y, shexp_out, R, P, D, dsk, slots, E, 0, 0)
+     return out
+ 
+ 
+-def _routed_fused(ext, x, pick, wts, ex, s, out, R, ids, members, limit, act_mode, add, before_down=None):
++def _routed_fused(ext, x, pick, wts, ex, s, out, R, ids, members, limit, act_mode, add, before_down=None,
++                  discard=DECODE_DISCARD):
+     """routed()'s decode window in three launches (DECODE "fused"): the six launches' arithmetic, in the same order."""
+ 
+     D, I, E, slots = ex.dims, ex.width, ex.count, s.slots
+@@ -528,13 +546,13 @@ def _routed_fused(ext, x, pick, wts, ex, s, out, R, ids, members, limit, act_mod
+     ext.grouped_decode(s.xg, s.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, ids, s.count, members, s.z, 2, D, I,
+                        P, s.cfg_gu[2], slots, ex.cb, DECODE_STAGES, ex.k2_gu[0], ex.k2_gu[1], 1, pick, E, ex.svh_g,
+                        ex.svh_u, ex.suh_d, s.xd, float(limit), act_mode, s.y, s.no_y, s.no_y, s.no_y, 0, 0, 1,
+-                       s.cnt_gu, int(DECODE_PDL), s.ready, s.ready_cnt, s.epoch, ready, int(DECODE_DISCARD))
++                       s.cnt_gu, int(DECODE_PDL), s.ready, s.ready_cnt, s.epoch, ready, int(discard))
+     if before_down is not None:            # the slots computed elsewhere: their y is in s.y before down combines
+         torch.cuda.current_stream().wait_event(before_down)
+     ext.grouped_decode(s.xd, s.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, ids, s.count, members, s.z, 1, I,
+                        D, P, 1, slots, ex.cb, DECODE_STAGES, ex.k2_d[0], ex.k2_d[1], 2, pick, E, ex.svh_d, ex.svh_d,
+                        ex.svh_d, s.xd, float(limit), act_mode, s.y, w, a, o, int(has_wts), int(has_add), 1, s.cnt_d,
+-                       int(DECODE_PDL), s.ready, s.ready_cnt, s.epoch, ready, int(DECODE_DISCARD))
++                       int(DECODE_PDL), s.ready, s.ready_cnt, s.epoch, ready, int(discard))
+     return out if has_wts else s.y[:P]
+ 
+ 
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/ablit.py b/src/tensorfold/families/deepseek_v41/cuda/ablit.py
+new file mode 100644
+index 0000000..cad5a24
+--- /dev/null
++++ b/src/tensorfold/families/deepseek_v41/cuda/ablit.py
+@@ -0,0 +1,172 @@
++"""Runtime abliteration of the main layers (TF_DS_ABLIT=<edit file>; lossy, opt-in).
++
++The rank-2 weight edit W' = W - s Q Q^T W of attn.wo_b and ffn.shared_experts.w2 is applied to those matrices' outputs
++instead: y' = y - s Q (Q^T y). The projection is linear, so each rank projects its own fp32 partial before the gather
++sums the ranks'. Same file and fingerprint as the Zig engine (families/dsv41/abliterate.zig).
++
++File (little endian): "TFABL001", u32 hidden, u32 rank, Q f32 [hidden, rank] row-major, scales f32 [layers, rank]
++(per main layer: [attn.wo_b, shared_experts.w2]). Pure torch / numpy: no CUDA import.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import math
++import os
++import struct
++
++import numpy as np
++import torch
++
++ENV = "TF_DS_ABLIT"
++SCALE_ENV = "TF_DS_ABLIT_SCALE"
++MAGIC = b"TFABL001"
++HIDDEN, RANK, LAYERS = 5120, 2, 40
++HEADER_BYTES = 16
++FILE_BYTES = HEADER_BYTES + HIDDEN * RANK * 4 + LAYERS * RANK * 4
++COL_ATTN, COL_SHEXP = 0, 1
++ORTHO_TOL = 1e-4
++MAX_MULT = 16.0
++FINGERPRINT_BYTES = 16
++
++
++class AblitError(RuntimeError):
++    """A bad edit file, scale or run shape; raised at start."""
++
++
++def path_from_env(env=None) -> str | None:
++    """Unset, "" or "0" is off; anything else is the edit file's path."""
++    v = (os.environ if env is None else env).get(ENV)
++    return None if v is None or v in ("", "0") else v
++
++
++def mult_from_env(env=None) -> float:
++    """TF_DS_ABLIT_SCALE: the multiplier of every scale (unset or "": 1), a finite number in (0, 16]."""
++    v = (os.environ if env is None else env).get(SCALE_ENV)
++    if v is None or v == "":
++        return 1.0
++    try:
++        x = float(v)
++    except ValueError:
++        raise AblitError(f"{SCALE_ENV}={v!r} is not a number") from None
++    if not (math.isfinite(x) and 0 < x <= MAX_MULT):
++        raise AblitError(
++            f"{SCALE_ENV}={v!r} must be a finite number in (0, {MAX_MULT:g}]"
++        )
++    return x
++
++
++def decode(blob: bytes) -> tuple[np.ndarray, np.ndarray]:
++    """(Q f32 [5120, 2], scales f32 [40, 2]) of a file's bytes; size, magic, shape, finiteness, non-negative scales and
++    an orthonormal Q (fp64 Gram, 1e-4) are checked."""
++    if len(blob) != FILE_BYTES:
++        raise AblitError(f"edit file is {len(blob)} bytes, expected {FILE_BYTES}")
++    if blob[: len(MAGIC)] != MAGIC:
++        raise AblitError("edit file has a bad magic")
++    hidden, rank = struct.unpack_from("<II", blob, 8)
++    if (hidden, rank) != (HIDDEN, RANK):
++        raise AblitError(
++            f"edit file is [{hidden}, {rank}], expected [{HIDDEN}, {RANK}]"
++        )
++    body = np.frombuffer(blob, dtype="<f4", offset=HEADER_BYTES)
++    q = body[: HIDDEN * RANK].reshape(HIDDEN, RANK).astype(np.float32)
++    s = body[HIDDEN * RANK :].reshape(LAYERS, RANK).astype(np.float32)
++    if not (np.isfinite(q).all() and np.isfinite(s).all()) or (s < 0).any():
++        raise AblitError("edit file has a non-finite value or a negative scale")
++    q64 = q.astype(np.float64)
++    err = float(np.abs(q64.T @ q64 - np.eye(RANK)).max())
++    if err > ORTHO_TOL:
++        raise AblitError(f"Q is not orthonormal (error {err:.3g})")
++    return q, s
++
++
++def encode(q: np.ndarray, s: np.ndarray) -> bytes:
++    """The file's bytes (the loader's counterpart; the tests' fixtures)."""
++    q = np.ascontiguousarray(q, dtype="<f4")
++    s = np.ascontiguousarray(s, dtype="<f4")
++    return MAGIC + struct.pack("<II", HIDDEN, RANK) + q.tobytes() + s.tobytes()
++
++
++def fingerprint(q: np.ndarray | None, s: np.ndarray | None) -> bytes:
++    """blake2b-128 of Q's then the scales' little-endian bytes; all zero for no edit."""
++    if q is None or s is None:
++        return bytes(FINGERPRINT_BYTES)
++    h = hashlib.blake2b(digest_size=FINGERPRINT_BYTES)
++    h.update(np.ascontiguousarray(q, dtype="<f4").tobytes())
++    h.update(np.ascontiguousarray(s, dtype="<f4").tobytes())
++    return h.digest()
++
++
++class Edit:
++    """The loaded edit: Q on the device, the scales on the host (a layer's launch is decided in Python, so a graph
++    captured with it holds the scale as a constant and no host read happens inside the capture).
++    """
++
++    def __init__(
++        self, q: np.ndarray, scales: np.ndarray, device="cpu", mult: float = 1.0
++    ):
++        with np.errstate(over="ignore"):
++            scales = (np.asarray(scales, dtype=np.float32) * np.float32(mult)).astype(
++                np.float32
++            )
++        if not np.isfinite(scales).all():
++            raise AblitError(f"{SCALE_ENV}={mult:g} overflows a scale")
++        self.fingerprint = fingerprint(q, scales)
++        self.q = torch.from_numpy(np.ascontiguousarray(q, dtype=np.float32)).to(device)
++        self.qt = self.q.t()
++        self.scales = [[float(x) for x in row] for row in scales]
++
++    def attn_scale(self, layer: int) -> float:
++        return self.scales[layer][COL_ATTN] if 0 <= layer < LAYERS else 0.0
++
++    def shexp_scale(self, layer: int) -> float:
++        return self.scales[layer][COL_SHEXP] if 0 <= layer < LAYERS else 0.0
++
++    def attn(self, layer: int, y: torch.Tensor) -> torch.Tensor:
++        """attn.wo_b's fp32 partial y [n, hidden] of ``layer``, projected in place (MTP layers, zero scales: no-op)."""
++        k = self.attn_scale(layer)
++        if k > 0:
++            y.addmm_(y @ self.q, self.qt, alpha=-k)
++        return y
++
++    def shexp(self, layer: int, out: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
++        """The MoE partial ``out`` [n, hidden], minus the projection of v: the shared expert's already weighted fp32
++        partial output of the same rows."""
++        k = self.shexp_scale(layer)
++        if k > 0:
++            out.addmm_(v @ self.q, self.qt, alpha=-k)
++        return out
++
++
++def check_model(dim: int, n_layers: int, world: int) -> None:
++    """What the edit needs of the run, checked once at start: TP2 and the file's shape."""
++    if world != 2:
++        raise AblitError(f"{ENV} needs a TP2 run (world {world})")
++    if dim != HIDDEN or n_layers != LAYERS:
++        raise AblitError(
++            f"{ENV} is for hidden {HIDDEN} and {LAYERS} main layers; this model has {dim} and {n_layers}"
++        )
++
++
++def load(dim: int, n_layers: int, world: int, device="cuda", env=None) -> Edit | None:
++    """The edit named by TF_DS_ABLIT (None when off); any problem raises AblitError naming the variable and the path."""
++    path = path_from_env(env)
++    if path is None:
++        return None
++    try:
++        check_model(dim, n_layers, world)
++        with open(path, "rb") as f:
++            blob = f.read(
++                FILE_BYTES + 1
++            )  # one more than the file's size, so a longer file is seen
++        q, s = decode(blob)
++        return Edit(q, s, device=device, mult=mult_from_env(env))
++    except (AblitError, OSError) as exc:
++        raise AblitError(f"{ENV}: {exc} ({path})") from exc
++
++
++def agree(prints: list[bytes]) -> bool:
++    """Whether every rank's fingerprint is the first's."""
++    return bool(prints) and all(
++        len(p) == FINGERPRINT_BYTES and p == prints[0] for p in prints
++    )
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/graph.py b/src/tensorfold/families/deepseek_v41/cuda/graph.py
+index beff17a..1c23d5a 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/graph.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/graph.py
+@@ -114,7 +114,7 @@ class StaticDecoder:
+             comp = sc.comp[src]
+         o = K.sparse_attn(q, lay.sink, ring, m._zero, True, comp, cidx, pos, hd ** -0.5, c.window)
+         K.rope_heads(o, cos, sin, pos, rd, inverse=True)
+-        out = mm(lay.wo_b, wo_a_out(lay, o), F32)
++        out = m.ablit_attn(lay, mm(lay.wo_b, wo_a_out(lay, o), F32))
+         l2_fork(m, lay, "moe")                                          # the MoE's mHC mix, gate, shared expert
+         return out
+ 
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/model.py b/src/tensorfold/families/deepseek_v41/cuda/model.py
+index 19a6673..c06a820 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/model.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/model.py
+@@ -20,6 +20,7 @@ from tensorfold.cuda.exl3 import experts as exl3_experts
+ from tensorfold.cuda.exl3 import prefill as exl3_prefill
+ 
+ from ..config import Cfg
++from . import ablit as ablit_mod
+ from . import kernels as K
+ from ..ops import (BF16, F32, EngramHasher, HostIds, RopeTables, fp4_qd, fp8_qd, hc_split_sinkhorn, rms_norm, rope_,
+                    sparse_attn)
+@@ -140,6 +141,11 @@ EXACT_MM = os.environ.get("TF_DS_EXACT_MM", "0") == "1"     # test mode: fp32 de
+ # copies, no cat), one input rotation launch per group, programmatic dependent launches. Every output has the bits of
+ # the per-layer path (0), so it changes no token.
+ GROUPED = os.environ.get("TF_DS_GROUPED_LINEAR", "1") != "0"
++# TF_DS_ABLIT=<edit file> (default off; lossy): runtime abliteration of the 40 main layers, y <- y - s Q (Q^T y) on the
++# fp32 partial of attn.wo_b and of the shared expert's w2 (per-layer scales s, Q [5120, 2]; cuda/ablit.py has the file),
++# before the cross-rank sum. TP2 only; a bad file, another shape or ranks on different edits stop the start. MTP layers,
++# routed experts, embeddings and Engram are untouched. TF_DS_ABLIT_SCALE=<x> (0 < x <= 16, default 1) multiplies every
++# scale. With the switch unset no op is added and no graph changes.
+ 
+ 
+ # Decode-window overlap (decode bodies: rounds.py, graph.py; the MoE: Model.moe). None of it changes an operation, an
+@@ -734,12 +740,32 @@ class Model:
+         self.graph_moe = False
+         self.rope = RopeTables(c)
+         self._zero = torch.zeros((1,), dtype=torch.int64, device="cuda")
++        self.ablit = ablit_mod.load(c.dim, c.n_layers, w.world)
++        if self.ablit is not None and EXACT_MM:
++            raise ablit_mod.AblitError(f"{ablit_mod.ENV} does not run with TF_DS_EXACT_MM=1")
++        self._agree_ablit()
+         if not KERNELS and KV_QUANT:
+             raise ValueError("TF_DS_KERNELS=0 (the torch path) reads bf16 caches only: also set TF_DS_KV=bf16")
+         for lay in w.layers:
+             if lay.idx_proj is not None:
+                 lay.idx_proj_h = lay.idx_proj.to(torch.float16).contiguous()
+ 
++    def _agree_ablit(self) -> None:
++        """Every rank holds the same edit (or none): a rank on another Q or scale sums wrong partials silently.
++        Collective on a multi-rank run, so it runs with the switch unset too."""
++        if self.comm.world == 1:
++            return
++        fp = self.ablit.fingerprint if self.ablit is not None else ablit_mod.fingerprint(None, None)
++        mine = torch.from_numpy(np.frombuffer(fp, dtype=np.float32).copy()).to("cuda")
++        g = self.comm.gather(mine).cpu()
++        if not ablit_mod.agree([g[r].numpy().tobytes() for r in range(g.shape[0])]):
++            raise ablit_mod.AblitError(f"{ablit_mod.ENV}: the ranks run different edits; set it (and "
++                                       f"{ablit_mod.SCALE_ENV}) alike on every rank")
++
++    def ablit_attn(self, lay, out: torch.Tensor) -> torch.Tensor:
++        """attn.wo_b's fp32 partial ``out`` of a main layer, abliterated (TF_DS_ABLIT); untouched when off."""
++        return out if self.ablit is None else self.ablit.attn(lay.idx, out)
++
+     # -- caches ---------------------------------------------------------------------------------------------------
+     def new_cache(self, cap: int) -> SeqCache:
+         c = self.cfg
+@@ -980,7 +1006,7 @@ class Model:
+         ring[pos[-keep:] % R] = kv[-keep:]
+         og = o.view(n, len(lay.wo_a), -1)
+         u = torch.cat([mm(wo, og[:, g].contiguous()) for g, wo in enumerate(lay.wo_a)], -1)
+-        return mm(lay.wo_b, u, F32)                                      # this rank's partial
++        return self.ablit_attn(lay, mm(lay.wo_b, u, F32))                # this rank's partial
+ 
+     def kv_source_update(self, lay, x: torch.Tensor, sc: SeqCache, start: int, shared: dict) -> None:
+         """A kv-source layer's compressed latents (and index keys) for rows at start.., into the caches."""
+@@ -1097,7 +1123,7 @@ class Model:
+         if not ring_mode:
+             keep = min(n, R)
+             ring[pos[-keep:] % R] = kv[-keep:]
+-        return mm(lay.wo_b, wo_a_out(lay, o), F32)
++        return self.ablit_attn(lay, mm(lay.wo_b, wo_a_out(lay, o), F32))
+ 
+     def _neg(self, n: int) -> torch.Tensor:
+         t = self.scratch.get(("neg", n))
+@@ -1153,10 +1179,23 @@ class Model:
+         if EXACT_MM:
+             return self._moe_exact(lay, x, pick, wts)
+         # the routing put the shared expert (the experts' last) in every row's last slot, unless it runs on the side
++        shared_slot = slots - 1 if shared_id == lay.experts.count - 1 else None
++        ab = self.ablit
++        if ab is None or not ab.shexp_scale(lay.idx) > 0:
++            out = exl3_experts.routed(x.contiguous(), pick.contiguous(), wts, lay.experts, s, None, n,
++                                      limit=c.swiglu_limit, act_mode=exl3_experts.ACT_F32, before_down=side_done,
++                                      shared_slot=shared_slot)
++            return out                                                    # fp32 partial [n, d]
++        # TF_DS_ABLIT: the shared expert's weighted output, from the kept per-slot outputs (decode windows) or a second
++        # combine (prompt chunks); this rank's partial of it is projected out of this rank's partial
++        chunk = n >= exl3_experts.EXACT_ROWS
++        v = torch.empty((n, x.shape[1]), dtype=F32, device=x.device) if chunk else None
+         out = exl3_experts.routed(x.contiguous(), pick.contiguous(), wts, lay.experts, s, None, n,
+                                   limit=c.swiglu_limit, act_mode=exl3_experts.ACT_F32, before_down=side_done,
+-                                  shared_slot=slots - 1 if shared_id == lay.experts.count - 1 else None)
+-        return out                                                        # fp32 partial [n, d]
++                                  shared_slot=shared_slot, keep_y=True, shexp_out=v)
++        if not chunk:
++            v = s.y[:n * slots].view(n, slots, -1)[:, -1] * wts[:, -1:]
++        return ab.shexp(lay.idx, out, v)
+ 
+     def _moe_scratch(self, lay, n: int, slots: int) -> "exl3_experts.Scratch":
+         prompt = n >= 64
+diff --git a/src/tensorfold/families/deepseek_v41/cuda/rounds.py b/src/tensorfold/families/deepseek_v41/cuda/rounds.py
+index 5357e99..f75de39 100644
+--- a/src/tensorfold/families/deepseek_v41/cuda/rounds.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/rounds.py
+@@ -217,7 +217,7 @@ class RoundDecoder:
+         o = K.sparse_attn(q, lay.sink, ring, m._zero, True, comp, cidx, pos, hd ** -0.5, c.window,
+                           wbase=wbase, cbase=cbase, ring_rows=RS)
+         K.rope_heads(o, cos, sin, pos, rd, inverse=True)
+-        out = mm(lay.wo_b, wo_a_out(lay, o), F32)
++        out = m.ablit_attn(lay, mm(lay.wo_b, wo_a_out(lay, o), F32))
+         l2_fork(m, lay, "moe")                                          # the MoE's mHC mix, gate, shared expert
+         return out
+ 
+@@ -269,6 +269,7 @@ class RoundDecoder:
+                 out = wo_ab(lay, o)                          # wo_a's epilogue rotates for wo_b
+             else:
+                 out = mm(lay.wo_b, wo_a_out(lay, o), F32)
++        out = m.ablit_attn(lay, out)
+         l2_fork(m, lay, "moe")                                          # the MoE's mHC mix, gate, shared expert
+         return out
+ 
+diff --git a/tests/test_dsv41_ablit.py b/tests/test_dsv41_ablit.py
+new file mode 100644
+index 0000000..a374f87
+--- /dev/null
++++ b/tests/test_dsv41_ablit.py
+@@ -0,0 +1,223 @@
++"""TF_DS_ABLIT: the edit file's parser, the switches, and the hook's math against a plain fp32 reference (CPU only)."""
++
++from __future__ import annotations
++
++import numpy as np
++import pytest
++import torch
++
++from tensorfold.families.deepseek_v41.cuda import ablit as ab
++
++N = 6
++
++
++def _q(seed: int = 0) -> np.ndarray:
++    g = np.random.default_rng(seed)
++    q, _ = np.linalg.qr(g.standard_normal((ab.HIDDEN, ab.RANK)))
++    return q.astype(np.float32)
++
++
++def _scales(seed: int = 1) -> np.ndarray:
++    g = np.random.default_rng(seed)
++    s = g.uniform(0.2, 1.5, (ab.LAYERS, ab.RANK)).astype(np.float32)
++    s[3, ab.COL_ATTN] = 0.0
++    s[4, ab.COL_SHEXP] = 0.0
++    return s
++
++
++def _rows(seed: int = 2, n: int = N) -> torch.Tensor:
++    return torch.from_numpy(
++        np.random.default_rng(seed).standard_normal((n, ab.HIDDEN)).astype(np.float32)
++        * 3
++    )
++
++
++def _ref(y: torch.Tensor, q: torch.Tensor, k: float) -> torch.Tensor:
++    return y - k * (q @ (q.t() @ y.t())).t()
++
++
++def test_file_size_is_the_zig_engines():
++    assert ab.FILE_BYTES == 41296
++
++
++def test_roundtrip():
++    q, s = _q(), _scales()
++    q2, s2 = ab.decode(ab.encode(q, s))
++    assert np.array_equal(q, q2) and np.array_equal(s, s2)
++
++
++@pytest.mark.parametrize(
++    "damage", ["short", "long", "magic", "rank", "nan", "neg", "ortho"]
++)
++def test_decode_rejects(damage):
++    q, s = _q(), _scales()
++    blob = bytearray(ab.encode(q, s))
++    if damage == "short":
++        blob = blob[:-1]
++    elif damage == "long":
++        blob += b"\0"
++    elif damage == "magic":
++        blob[0] = ord("X")
++    elif damage == "rank":
++        blob[12] = 3
++    elif damage == "nan":
++        blob[ab.HEADER_BYTES : ab.HEADER_BYTES + 4] = np.float32("nan").tobytes()
++    elif damage == "neg":
++        s[0, 0] = -0.1
++        blob = bytearray(ab.encode(q, s))
++    else:
++        blob = bytearray(ab.encode(q * 1.01, s))
++    with pytest.raises(ab.AblitError):
++        ab.decode(bytes(blob))
++
++
++def test_switch_is_a_path():
++    assert ab.path_from_env({}) is None
++    assert ab.path_from_env({ab.ENV: ""}) is None
++    assert ab.path_from_env({ab.ENV: "0"}) is None
++    assert ab.path_from_env({ab.ENV: "1"}) == "1"
++    assert ab.path_from_env({ab.ENV: "/x/edit.bin"}) == "/x/edit.bin"
++
++
++def test_multiplier():
++    assert ab.mult_from_env({}) == 1.0
++    assert ab.mult_from_env({ab.SCALE_ENV: ""}) == 1.0
++    assert ab.mult_from_env({ab.SCALE_ENV: "0.75"}) == 0.75
++    assert ab.mult_from_env({ab.SCALE_ENV: "16"}) == 16.0
++    for bad in ("0", "-1", "17", "nan", "inf", "x"):
++        with pytest.raises(ab.AblitError):
++            ab.mult_from_env({ab.SCALE_ENV: bad})
++
++
++def test_attn_matches_reference():
++    q, s = _q(), _scales()
++    e = ab.Edit(q, s)
++    qt = torch.from_numpy(q)
++    for layer in (0, 17, 39):
++        y = _rows()
++        want = _ref(y, qt, float(s[layer, ab.COL_ATTN]))
++        got = e.attn(layer, y.clone())
++        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-4)
++    y = _rows()
++    out = e.attn(0, y)
++    assert out is y  # in place, the layer's own buffer
++
++
++def test_attn_removes_the_direction():
++    q = _q()
++    s = np.ones((ab.LAYERS, ab.RANK), dtype=np.float32)
++    y = ab.Edit(q, s).attn(5, _rows())
++    assert float((y @ torch.from_numpy(q)).abs().max()) < 1e-3
++
++
++def test_shexp_matches_reference():
++    q, s = _q(), _scales()
++    e = ab.Edit(q, s)
++    qt = torch.from_numpy(q)
++    for layer in (0, 17, 39):
++        out, v = _rows(3), _rows(4)
++        want = out - float(s[layer, ab.COL_SHEXP]) * (qt @ (qt.t() @ v.t())).t()
++        got = e.shexp(layer, out.clone(), v)
++        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-4)
++
++
++def test_shexp_edit_is_linear_over_the_rank_split():
++    # each TP rank projects its own partial; the sum is the projection of the sum
++    q, s = _q(), _scales()
++    e = ab.Edit(q, s)
++    a, b = _rows(5), _rows(6)
++    va, vb = _rows(7), _rows(8)
++    split = e.shexp(9, a.clone(), va) + e.shexp(9, b.clone(), vb)
++    whole = e.shexp(9, a + b, va + vb)
++    torch.testing.assert_close(split, whole, rtol=1e-5, atol=1e-3)
++
++
++def test_zero_scale_layer_and_mtp_layers_are_identity():
++    e = ab.Edit(_q(), _scales())
++    y, v = _rows(), _rows(9)
++    assert torch.equal(e.attn(3, y.clone()), y)  # scale 0
++    assert torch.equal(e.shexp(4, y.clone(), v), y)
++    for layer in (ab.LAYERS, ab.LAYERS + 2):  # MTP layers
++        assert torch.equal(e.attn(layer, y.clone()), y)
++        assert torch.equal(e.shexp(layer, y.clone(), v), y)
++
++
++def test_all_zero_scales_are_identity():
++    e = ab.Edit(_q(), np.zeros((ab.LAYERS, ab.RANK), dtype=np.float32))
++    y, v = _rows(), _rows(9)
++    assert torch.equal(e.attn(7, y.clone()), y)
++    assert torch.equal(e.shexp(7, y.clone(), v), y)
++
++
++def test_multiplier_scales_the_edit():
++    q, s = _q(), _scales()
++    qt = torch.from_numpy(q)
++    y = _rows()
++    got = ab.Edit(q, s, mult=0.5).attn(8, y.clone())
++    torch.testing.assert_close(
++        got, _ref(y, qt, 0.5 * float(s[8, ab.COL_ATTN])), rtol=1e-5, atol=1e-4
++    )
++    e1, e2 = ab.Edit(q, s), ab.Edit(q, s, mult=2.0)
++    assert e1.fingerprint != e2.fingerprint
++    with pytest.raises(ab.AblitError):
++        ab.Edit(q, np.full((ab.LAYERS, ab.RANK), 3e38, dtype=np.float32), mult=16.0)
++
++
++def test_fingerprint():
++    q, s = _q(), _scales()
++    assert ab.fingerprint(None, None) == bytes(ab.FINGERPRINT_BYTES)
++    f = ab.fingerprint(q, s)
++    assert len(f) == ab.FINGERPRINT_BYTES and f != bytes(ab.FINGERPRINT_BYTES)
++    assert f == ab.fingerprint(q.copy(), s.copy())
++    s2 = s.copy()
++    s2[0, 0] += 1e-3
++    assert f != ab.fingerprint(q, s2)
++    assert (
++        ab.agree([f, f])
++        and not ab.agree([f, ab.fingerprint(q, s2)])
++        and not ab.agree([])
++    )
++
++
++def test_load_off_and_on(tmp_path):
++    assert ab.load(ab.HIDDEN, ab.LAYERS, 2, device="cpu", env={}) is None
++    path = tmp_path / "edit.bin"
++    path.write_bytes(ab.encode(_q(), _scales()))
++    e = ab.load(
++        ab.HIDDEN,
++        ab.LAYERS,
++        2,
++        device="cpu",
++        env={ab.ENV: str(path), ab.SCALE_ENV: "2"},
++    )
++    assert e is not None and e.attn_scale(0) == pytest.approx(
++        2 * float(_scales()[0, 0])
++    )
++    assert e.attn_scale(ab.LAYERS) == 0.0
++
++
++def test_load_fails_loudly(tmp_path):
++    path = tmp_path / "edit.bin"
++    path.write_bytes(ab.encode(_q(), _scales()))
++    env = {ab.ENV: str(path)}
++    for world in (1, 4):  # not TP2
++        with pytest.raises(ab.AblitError, match="TP2"):
++            ab.load(ab.HIDDEN, ab.LAYERS, world, device="cpu", env=env)
++    with pytest.raises(ab.AblitError, match="hidden"):
++        ab.load(4096, ab.LAYERS, 2, device="cpu", env=env)
++    with pytest.raises(ab.AblitError, match="main layers"):
++        ab.load(ab.HIDDEN, 43, 2, device="cpu", env=env)
++    with pytest.raises(ab.AblitError, match=ab.ENV):
++        ab.load(
++            ab.HIDDEN,
++            ab.LAYERS,
++            2,
++            device="cpu",
++            env={ab.ENV: str(tmp_path / "missing.bin")},
++        )
++    path.write_bytes(b"junk")
++    with pytest.raises(ab.AblitError, match=ab.ENV):
++        ab.load(ab.HIDDEN, ab.LAYERS, 2, device="cpu", env=env)
++    path.write_bytes(ab.encode(_q(), _scales()))
++    with pytest.raises(ab.AblitError, match=ab.SCALE_ENV):
++        ab.load(ab.HIDDEN, ab.LAYERS, 2, device="cpu", env={**env, ab.SCALE_ENV: "99"})
+diff --git a/tools/dsv41/REPORT.md b/tools/dsv41/REPORT.md
+index c4e3cd3..8a1fd8c 100644
+--- a/tools/dsv41/REPORT.md
++++ b/tools/dsv41/REPORT.md
+@@ -137,6 +137,10 @@ kernel cache at start; page-cache state was not recorded for either side.
+ # automatically). NCCL_SOCKET_IFNAME / NCCL_IB_HCA / NCCL_IB_GID_INDEX select the RoCE link (the RDMA gather reads
+ # NCCL_IB_HCA and NCCL_IB_GID_INDEX too, GID index 5 by default). Optional: TF_API_KEY_FILE=<API_KEY_FILE> makes every
+ # route but /health require that key (pass the same file to kit_bench.py with --key-file).
++# Optional, lossy: TF_DS_ABLIT=<EDIT_FILE> (the same on both ranks) abliterates the 40 main layers at run time, y -= s Q (Q^T y)
++# on the fp32 partial of attn.wo_b and of the shared expert's w2 before the ranks' sum (file layout: cuda/ablit.py;
++# TP2 only; a bad file, another shape or differing ranks stop the start). TF_DS_ABLIT_SCALE=<x>, 0 < x <= 16, multiplies
++# every scale. Unset (the default): no op added, graphs unchanged.
+ # the served configuration: TF_DS_RANK_CACHE=<CACHE_DIR> keeps each rank's weights in one file (~106 GB a rank,
+ # written on the first start)
+ TF_DS_REPLAY=1 TF_DS_PREFILL_CHUNK=2048 TF_DS_RANK_CACHE=<CACHE_DIR> tensorfold serve <MODEL_DIR> \

@@ -1,0 +1,26 @@
+From d5ceae2da3e503faae787982892c8f75383d73e2 Mon Sep 17 00:00:00 2001
+From: Lukasz Raczylo <lukasz@raczylo.com>
+Date: Thu, 19 Nov 2026 15:48:19 +0000
+Subject: [PATCH 10/11] test(env): cover TF_Q27_ABLIT and TF_Q27_ABLIT_SCALE
+
+The environment test requires a valid case for every registered rule. The ablit rules had none, so test-environment-host failed.
+---
+ zig/src/platform/environment_test.zig | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f5b3c277b..f6493e36c 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -276,6 +276,8 @@ const valid = [_]Case{
+     .{ .name = "TF_DSV41_CALIB_DEEP_REPS", .raw = "1", .n = 1 },
+     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = " 600000 ", .n = 600000 },
+     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "0", .n = 0 },
++    .{ .name = "TF_Q27_ABLIT", .raw = "/ablit/q27 edit.bin", .n = 0 },
++    .{ .name = "TF_Q27_ABLIT_SCALE", .raw = "2", .n = 0x4000000000000000 }, // a real travels as its f64 bits
+ };
+ 
+ test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
+-- 
+2.56.1
+

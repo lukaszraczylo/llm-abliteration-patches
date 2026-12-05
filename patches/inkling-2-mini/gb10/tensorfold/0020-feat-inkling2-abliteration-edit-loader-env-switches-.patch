@@ -1,0 +1,575 @@
+From 8246500ec816495673b416224af1608fdf3ca45d Mon Sep 17 00:00:00 2001
+From: Lukasz Raczylo <lukasz@raczylo.com>
+Date: Sat, 21 Nov 2026 02:52:30 +0000
+Subject: [PATCH 20/78] feat(inkling2): abliteration edit loader, env switches
+ and kernel
+
+Add the TFINK2A1 edit file loader with its checks, the tf_ink2l_ablit
+kernel (rank at most 8, no fused multiply-add), ablit.open and apply, and
+the tf-ink2-check ablit subcommand. Register TF_INK2_ABLIT,
+TF_INK2_ABLIT_SCALE and TF_INK2_EMBED_HOST in the strict environment
+table. tf-ink2-check now reads TF_INK2_EMBED_HOST through the table.
+---
+ CHANGELOG.md                               |   2 +
+ zig/kernels/cuda/inkling2/loop.cu          |  22 ++
+ zig/src/families/inkling2/ablit.zig        | 274 +++++++++++++++++++++
+ zig/src/families/inkling2/check_main.zig   |  64 ++++-
+ zig/src/families/inkling2/inkling2.zig     |   2 +
+ zig/src/families/inkling2/loop_kernels.zig |   6 +-
+ zig/src/platform/environment.zig           |   3 +
+ zig/src/platform/environment_test.zig      |   4 +
+ 8 files changed, 369 insertions(+), 8 deletions(-)
+ create mode 100644 zig/src/families/inkling2/ablit.zig
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 5ce5a2b4c8..43ad26ad28 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
+ 
+ ## Unreleased
+ 
++- Inkling 2: `TF_INK2_ABLIT=<file>` applies a rank-r residual edit (`TFINK2A1` file, checked for size, shape, finite values, non-negative scales and an orthonormal basis) to every attention output projection with a per-layer scale, times `TF_INK2_ABLIT_SCALE` (above 0, at most 16); unset, empty or `0` leaves behaviour unchanged. `TF_INK2_ABLIT`, `TF_INK2_ABLIT_SCALE` and `TF_INK2_EMBED_HOST` are rows of the strict environment table, and `tf-ink2-check ablit` runs the `tf_ink2l_ablit` kernel on a file of rows for a reference to compare (refs #3476). Thanks to @ajensenwaud.
++
+ - Inkling 2: a host plan gives, for each of the 48 visits of Inkling 2 Mini, the finished-block count of the five-slot residual stack, whether the layer closes a block, the two blocks the prelude restart saves to the message bank, whether the visit reads messages, and what feeds the next visit (normalised mix, fp32 mix, the saved prelude destinations, or the head); a test runs the plan on physical slots against the reference's list semantics (refs #3476). Thanks to @ajensenwaud.
+ 
+ - Inkling 2: the `inkling2_loop` kernel image has the loop's cross-pass message kernel (a two-source softmax mix of the previous pass's blocks for the attn, k, v and mlp streams, with the query scale applied once in the kernel) and the controller kernels (RMS-normalised pair, rank-64 down projection, gain and forget gates, tanh blend without fused multiply-add, and the sublayer RMS norm), and `tf-ink2-check loop` writes the messages and the four normed controller outputs of one core layer for a reference to compare (refs #3476). Thanks to @ajensenwaud.
+diff --git a/zig/kernels/cuda/inkling2/loop.cu b/zig/kernels/cuda/inkling2/loop.cu
+index 538932b0b1..e19ed42592 100644
+--- a/zig/kernels/cuda/inkling2/loop.cu
++++ b/zig/kernels/cuda/inkling2/loop.cu
+@@ -470,3 +470,25 @@ extern "C" __global__ void tf_ink2l_ctl_blend(const float* dest, const float* ms
+         out[(size_t)row * c + n] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(z[n], inv), __bfloat162float(norm_w[n])));
+     }
+ }
++
++// ---- Abliteration (ref.ablit.Ablit.apply): y -= (table[layer]) * Q (Q^T y) on one row a block, rank <= kAblitMaxRank ----
++// Warp j computes c_j = sum_i q[i, j] * y[i] (lane-strided fmaf chain, xor-shuffle tree); the update sums j in increasing order.
++constexpr int kAblitMaxRank = 8;
++
++extern "C" __global__ void tf_ink2l_ablit(const float* q, const float* table, __nv_bfloat16* y, int hidden, int rank, int layer) {
++    __shared__ float c[kAblitMaxRank];
++    const float s = table[layer];
++    if (s == 0.0f || rank > kAblitMaxRank) return;
++    __nv_bfloat16* row = y + (size_t)blockIdx.x * hidden;
++    const int warp = threadIdx.x >> 5;
++    if (warp < rank) {
++        const float dot = warpDot([&](int i) { return __bfloat162float(row[i]); }, [&](int i) { return q[(size_t)i * rank + warp]; }, hidden);
++        if ((threadIdx.x & 31) == 0) c[warp] = dot;
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < hidden; i += kThreads) {
++        float acc = 0.0f;
++        for (int j = 0; j < rank; ++j) acc = __fadd_rn(acc, __fmul_rn(q[(size_t)i * rank + j], c[j]));
++        row[i] = __float2bfloat16_rn(__fsub_rn(__bfloat162float(row[i]), __fmul_rn(s, acc)));
++    }
++}
+diff --git a/zig/src/families/inkling2/ablit.zig b/zig/src/families/inkling2/ablit.zig
+new file mode 100644
+index 0000000000..8eaf183b05
+--- /dev/null
++++ b/zig/src/families/inkling2/ablit.zig
+@@ -0,0 +1,274 @@
++//! TF_INK2_ABLIT: the residual edit file, its device state and the kernel launch after an attention output projection.
++const std = @import("std");
++const cuda = @import("cuda");
++const platform = @import("sys");
++const loop_kernels = @import("loop_kernels.zig");
++
++pub const magic = "TFINK2A1";
++pub const max_scale: f32 = 16.0;
++pub const max_rank = 8;
++const header_bytes = magic.len + 3 * 4;
++const ortho_tol = 1e-4;
++const path_env = "TF_INK2_ABLIT";
++const scale_env = "TF_INK2_ABLIT_SCALE";
++const off_text = "0";
++const block_threads = loop_kernels.actq_threads;
++
++pub const Error = error{ BadSize, BadMagic, BadShape, NotFinite, NegativeScale, NotOrthonormal, OutOfMemory };
++
++pub const Edit = struct {
++    hidden: u32,
++    layers: u32,
++    rank: u32,
++    q: []f32, // [hidden, rank] row-major
++    scales: []f32, // [layers]
++
++    pub fn deinit(e: Edit, gpa: std.mem.Allocator) void {
++        gpa.free(e.q);
++        gpa.free(e.scales);
++    }
++};
++
++fn u32At(bytes: []const u8, at: usize) u32 {
++    return std.mem.readInt(u32, bytes[at..][0..4], .little);
++}
++
++fn f32At(bytes: []const u8, at: usize) f32 {
++    return @bitCast(u32At(bytes, at));
++}
++
++pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, hidden: u32, layers: u32) Error!Edit {
++    if (bytes.len < header_bytes) return error.BadSize;
++    if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.BadMagic;
++    const rank = u32At(bytes, magic.len + 8);
++    if (u32At(bytes, magic.len) != hidden or u32At(bytes, magic.len + 4) != layers or rank < 1 or rank > max_rank) return error.BadShape;
++    const nq = @as(usize, hidden) * rank;
++    if (bytes.len != header_bytes + 4 * (nq + layers)) return error.BadSize;
++    const q = try gpa.alloc(f32, nq);
++    errdefer gpa.free(q);
++    const scales = try gpa.alloc(f32, layers);
++    errdefer gpa.free(scales);
++    for (q, 0..) |*v, i| {
++        v.* = f32At(bytes, header_bytes + 4 * i);
++        if (!std.math.isFinite(v.*)) return error.NotFinite;
++    }
++    for (scales, 0..) |*v, i| {
++        v.* = f32At(bytes, header_bytes + 4 * (nq + i));
++        if (!std.math.isFinite(v.*)) return error.NotFinite;
++        if (v.* < 0) return error.NegativeScale;
++    }
++    for (0..rank) |a| for (a..rank) |b| {
++        var dot: f64 = 0;
++        for (0..hidden) |i| dot += @as(f64, q[i * rank + a]) * q[i * rank + b];
++        if (@abs(dot - @as(f64, @floatFromInt(@intFromBool(a == b)))) > ortho_tol) return error.NotOrthonormal;
++    };
++    return .{ .hidden = hidden, .layers = layers, .rank = rank, .q = q, .scales = scales };
++}
++
++pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8, hidden: u32, layers: u32) !Edit {
++    const max = header_bytes + 4 * (@as(usize, hidden) * max_rank + layers);
++    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max + 1));
++    defer gpa.free(bytes);
++    return parse(gpa, bytes, hidden, layers);
++}
++
++/// The edit file's path from the setting's raw text: unset, blank or "0" is off.
++pub fn pathOf(raw: ?[]const u8) platform.environment.Error!?[]const u8 {
++    const p = (try platform.environment.path(path_env, raw)) orelse return null;
++    return if (std.mem.eql(u8, p, off_text)) null else p;
++}
++
++pub const State = struct {
++    q: cuda.DeviceBuffer,
++    table: cuda.DeviceBuffer, // table[l] = scales[l] * multiplier
++    host: []f32, // the same table: a zero entry launches nothing
++    rank: u32,
++};
++
++/// The edit on the device, its scales times `mult`.
++pub fn upload(gpa: std.mem.Allocator, d: *const cuda.Driver, file: Edit, mult: f32) !State {
++    const host = try gpa.alloc(f32, file.scales.len);
++    errdefer gpa.free(host);
++    for (host, file.scales) |*h, s| h.* = s * mult;
++    var q = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(file.q));
++    errdefer q.free();
++    var table = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(host));
++    errdefer table.free();
++    return .{ .q = q, .table = table, .host = host, .rank = file.rank };
++}
++
++/// Loads the edit when TF_INK2_ABLIT names a file; null leaves the engine untouched.
++pub fn open(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, hidden: u32, layers: u32) !?State {
++    const path = (try pathOf(platform.environment.Process.get(.{}, path_env))) orelse return null;
++    const mult = try platform.environment.read(f32, scale_env, 1.0);
++    const file = try load(gpa, io, path, hidden, layers);
++    defer file.deinit(gpa);
++    const st = try upload(gpa, d, file, mult);
++    std.debug.print("info: residual edit {s}, rank {d}, scale x{d}\n", .{ path, file.rank, mult });
++    return st;
++}
++
++pub fn close(st: *State, gpa: std.mem.Allocator) void {
++    st.q.free();
++    st.table.free();
++    gpa.free(st.host);
++    st.* = undefined;
++}
++
++/// `rows` rows of bf16 hidden values at `y`, an attention output projection of `layer`.
++pub fn apply(k: *const loop_kernels.Kernels, st: *const State, s: cuda.Stream, layer: u32, y: u64, rows: usize, hidden: u32) !void {
++    if (layer >= st.host.len) return error.BadLayer;
++    if (rows == 0 or st.host[layer] == 0) return;
++    var args: cuda.Args = .{};
++    args.add(st.q.ptr);
++    args.add(st.table.ptr);
++    args.add(y);
++    args.add(@as(i32, @intCast(hidden)));
++    args.add(@as(i32, @intCast(st.rank)));
++    args.add(@as(i32, @intCast(layer)));
++    try cuda.launch.launch(k.ablit, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = block_threads } }, s, &args);
++}
++
++const t = std.testing;
++const mini_hidden = 2304;
++const mini_layers = 24;
++const mini_scales = [mini_layers]f32{ 0, 0, 0, 0, 4, 4, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 4, 4, 4, 4, 4, 4 };
++
++/// The Mini file image: Q's first two basis vectors, `col_scale` applied to column 1.
++fn image(gpa: std.mem.Allocator, rank: u32, col_scale: f32) ![]u8 {
++    const nq = mini_hidden * rank;
++    const out = try gpa.alloc(u8, header_bytes + 4 * (nq + mini_layers));
++    @memset(out, 0);
++    @memcpy(out[0..magic.len], magic);
++    std.mem.writeInt(u32, out[8..12], mini_hidden, .little);
++    std.mem.writeInt(u32, out[12..16], mini_layers, .little);
++    std.mem.writeInt(u32, out[16..20], rank, .little);
++    for (0..rank) |j| {
++        const v: f32 = if (j == 1) col_scale else 1.0;
++        std.mem.writeInt(u32, out[header_bytes + 4 * (j * rank + j) ..][0..4], @bitCast(v), .little);
++    }
++    for (mini_scales, 0..) |s, l| std.mem.writeInt(u32, out[header_bytes + 4 * (nq + l) ..][0..4], @bitCast(s), .little);
++    return out;
++}
++
++fn setF32(bytes: []u8, at: usize, v: f32) void {
++    std.mem.writeInt(u32, bytes[at..][0..4], @bitCast(v), .little);
++}
++
++test "parse accepts the Mini file" {
++    const img = try image(t.allocator, 2, 1.0);
++    defer t.allocator.free(img);
++    try t.expectEqual(@as(usize, 18548), img.len);
++    const e = try parse(t.allocator, img, mini_hidden, mini_layers);
++    defer e.deinit(t.allocator);
++    try t.expectEqual(@as(u32, 2), e.rank);
++    try t.expectEqualSlices(f32, &mini_scales, e.scales);
++    try t.expectEqual(@as(f32, 1.0), e.q[0]);
++    try t.expectEqual(@as(f32, 1.0), e.q[3]);
++}
++
++test "parse refuses each bad file with its own error" {
++    const img = try image(t.allocator, 2, 1.0);
++    defer t.allocator.free(img);
++    const p = struct {
++        fn run(bytes: []const u8, hidden: u32) Error!Edit {
++            return parse(t.allocator, bytes, hidden, mini_layers);
++        }
++    };
++    try t.expectError(error.BadSize, p.run(img[0 .. img.len - 1], mini_hidden));
++    try t.expectError(error.BadSize, p.run(img[0 .. header_bytes - 1], mini_hidden));
++    try t.expectError(error.BadShape, p.run(img, mini_hidden + 1));
++    const bad = try t.allocator.dupe(u8, img);
++    defer t.allocator.free(bad);
++    @memcpy(bad[0..magic.len], "TFINK2B1");
++    try t.expectError(error.BadMagic, p.run(bad, mini_hidden));
++    @memcpy(bad[0..magic.len], magic);
++    std.mem.writeInt(u32, bad[16..20], 0, .little);
++    try t.expectError(error.BadShape, p.run(bad, mini_hidden));
++    std.mem.writeInt(u32, bad[16..20], max_rank + 1, .little);
++    try t.expectError(error.BadShape, p.run(bad, mini_hidden));
++    @memcpy(bad, img);
++    setF32(bad, header_bytes, std.math.nan(f32));
++    try t.expectError(error.NotFinite, p.run(bad, mini_hidden));
++    @memcpy(bad, img);
++    setF32(bad, img.len - 4, -0.5);
++    try t.expectError(error.NegativeScale, p.run(bad, mini_hidden));
++    setF32(bad, img.len - 4, std.math.inf(f32));
++    try t.expectError(error.NotFinite, p.run(bad, mini_hidden));
++    const scaled = try image(t.allocator, 2, 1.001);
++    defer t.allocator.free(scaled);
++    try t.expectError(error.NotOrthonormal, p.run(scaled, mini_hidden));
++}
++
++test "parse refuses a non-orthogonal pair of unit columns" {
++    const img = try image(t.allocator, 2, 1.0);
++    defer t.allocator.free(img);
++    setF32(img, header_bytes + 4 * (0 * 2 + 1), 0.01);
++    try t.expectError(error.NotOrthonormal, parse(t.allocator, img, mini_hidden, mini_layers));
++}
++
++test "parse takes rank 1 and rank 8" {
++    for ([_]u32{ 1, 8 }) |r| {
++        const img = try image(t.allocator, r, 1.0);
++        defer t.allocator.free(img);
++        const e = try parse(t.allocator, img, mini_hidden, mini_layers);
++        defer e.deinit(t.allocator);
++        try t.expectEqual(r, e.rank);
++    }
++}
++
++test "env off" {
++    const env = platform.environment;
++    try t.expectEqual(@as(?[]const u8, null), try pathOf(null));
++    try t.expectEqual(@as(?[]const u8, null), try pathOf(""));
++    try t.expectEqual(@as(?[]const u8, null), try env.path(path_env, ""));
++    try t.expectEqual(@as(?[]const u8, null), try pathOf("0"));
++    try t.expectEqualStrings("/a/b", (try pathOf("/a/b")).?);
++    try t.expectError(error.InvalidEnvironment, pathOf("/a\nb"));
++}
++
++test "scale env" {
++    const env = platform.environment;
++    try t.expectEqual(@as(f32, 1.0), try env.value(f32, scale_env, null, 1.0));
++    try t.expectEqual(@as(f32, 2.5), try env.value(f32, scale_env, "2.5", 1.0));
++    try t.expectEqual(@as(f32, max_scale), try env.value(f32, scale_env, "16", 1.0));
++    for ([_][]const u8{ "0", "-1", "16.5", "nan", "inf", "abc" }) |bad|
++        try t.expectError(error.InvalidEnvironment, env.value(f32, scale_env, bad, 1.0));
++}
++
++test "embed host env" {
++    const env = platform.environment;
++    try t.expectEqual(false, try env.value(bool, "TF_INK2_EMBED_HOST", null, false));
++    try t.expectEqual(true, try env.value(bool, "TF_INK2_EMBED_HOST", "1", false));
++    try t.expectError(error.InvalidEnvironment, env.value(bool, "TF_INK2_EMBED_HOST", "x", false));
++}
++
++test "rows registered" {
++    for ([_][:0]const u8{ path_env, scale_env, "TF_INK2_EMBED_HOST" }) |name|
++        try t.expectEqual(platform.environment.Scope.cuda, platform.environment.rule(name).scope);
++}
++
++test "apply launches a block a row and nothing for a zero scale" {
++    const Fake = struct {
++        var grid_x: u32 = 0;
++        var count: usize = 0;
++        fn launch(_: cuda.abi.Function, gx: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
++            grid_x = gx;
++            count += 1;
++            return 0;
++        }
++    };
++    var d: cuda.Driver = undefined;
++    d.api.cuLaunchKernel = Fake.launch;
++    var k: loop_kernels.Kernels = undefined;
++    k.ablit = .{ .d = &d, .handle = @ptrFromInt(1) };
++    var host = [_]f32{ 0, 4 };
++    const st: State = .{ .q = undefined, .table = undefined, .host = &host, .rank = 2 };
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    try apply(&k, &st, s, 0, 0x1000, 4, mini_hidden);
++    try t.expectEqual(@as(usize, 0), Fake.count);
++    try apply(&k, &st, s, 1, 0x1000, 4, mini_hidden);
++    try t.expectEqual(@as(usize, 1), Fake.count);
++    try t.expectEqual(@as(u32, 4), Fake.grid_x);
++    try t.expectError(error.BadLayer, apply(&k, &st, s, 2, 0x1000, 4, mini_hidden));
++}
+diff --git a/zig/src/families/inkling2/check_main.zig b/zig/src/families/inkling2/check_main.zig
+index 77aa5ff469..cf4c5907d1 100644
+--- a/zig/src/families/inkling2/check_main.zig
++++ b/zig/src/families/inkling2/check_main.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const ink2 = @import("inkling2");
++const environment = @import("sys").environment;
+ 
+ const usage =
+     \\usage: tf-ink2-check <subcommand> --out DIR [options]
+@@ -9,12 +10,16 @@ const usage =
+     \\actq --in DIR: reads x_nvfp4_<k>.bf16 and x_mxfp8_<k>.bf16 (shapes in DIR/shapes.json), writes nvfp4_<k>.f32 and mxfp8_<k>.f32 (dequantised), nvfp4_values_/nvfp4_scales_/nvfp4_amax_<k>.f32, mxfp8_values_<k>.f32 and mxfp8_exps_<k>.u8
+     \\moe --model DIR --layers L-L --rows N --in DIR: reads DIR/x.bf16 ([N, 2304]), runs layer L's routed MoE, writes out.bf16, pick.i32 ([N, 8]) and gamma.f32 ([N, 8])
+     \\loop --model DIR --layer L --rows N --in DIR: reads bank.bf16 ([2, N, 2304]), dest.f32 ([N, 2304]) and norm.bf16 ([2304]), runs core layer L's four cross-pass messages and controllers, writes msgs.f32 ([4, N, 2304]) and ctl_<attn|k|v|mlp>.bf16 ([N, 2304])
++    \\ablit --file F --layer L --mult M --in DIR: reads DIR/y.bf16 ([N, 2304]), applies the edit file F at layer L with scale multiplier M, writes y.bf16
+     \\weights --model DIR [--layers A-B] [--readback NAME,...]: uploads the text weights (TF_INK2_EMBED_HOST=1 keeps the
+     \\    embedding on the host), writes DIR/weights.json with peak_rss_mib and device_bytes, and one row per readback
+     \\    tensor (names below model.llm., e.g. layers.0.attn.wo_ud.weight)
+     \\
+ ;
+ 
++const loop_hidden = 2304;
++const loop_max_rows = 4096;
++const ink2_layers = 24;
+ const embed_host_env = "TF_INK2_EMBED_HOST";
+ const dev_context = 2048;
+ const dev_chunk_rows = 64;
+@@ -30,6 +35,8 @@ const Args = struct {
+     readback: ?[]const u8 = null,
+     rows: ?usize = null,
+     layer: ?u32 = null,
++    file: ?[]const u8 = null,
++    mult: f32 = 1.0,
+ };
+ 
+ fn parseLayers(text: []const u8) !ink2.budget.LayerRange {
+@@ -44,7 +51,7 @@ fn parseArgs(args: []const [:0]const u8) !Args {
+     while (i < args.len) : (i += 2) {
+         if (i + 1 >= args.len) return error.Usage;
+         const v: []const u8 = args[i + 1];
+-        if (std.mem.eql(u8, args[i], "--out")) a.out = v else if (std.mem.eql(u8, args[i], "--model")) a.model = v else if (std.mem.eql(u8, args[i], "--in")) a.in = v else if (std.mem.eql(u8, args[i], "--layers")) a.layers = try parseLayers(v) else if (std.mem.eql(u8, args[i], "--readback")) a.readback = v else if (std.mem.eql(u8, args[i], "--rows")) a.rows = try std.fmt.parseInt(usize, v, 10) else if (std.mem.eql(u8, args[i], "--layer")) a.layer = try std.fmt.parseInt(u32, v, 10) else return error.Usage;
++        if (std.mem.eql(u8, args[i], "--out")) a.out = v else if (std.mem.eql(u8, args[i], "--model")) a.model = v else if (std.mem.eql(u8, args[i], "--in")) a.in = v else if (std.mem.eql(u8, args[i], "--layers")) a.layers = try parseLayers(v) else if (std.mem.eql(u8, args[i], "--readback")) a.readback = v else if (std.mem.eql(u8, args[i], "--rows")) a.rows = try std.fmt.parseInt(usize, v, 10) else if (std.mem.eql(u8, args[i], "--layer")) a.layer = try std.fmt.parseInt(u32, v, 10) else if (std.mem.eql(u8, args[i], "--file")) a.file = v else if (std.mem.eql(u8, args[i], "--mult")) a.mult = try std.fmt.parseFloat(f32, v) else return error.Usage;
+     }
+     return a;
+ }
+@@ -87,6 +94,13 @@ pub fn main(init: std.process.Init) !u8 {
+         try loopLayer(init, a, in, out);
+         return 0;
+     }
++    if (std.mem.eql(u8, a.sub, "ablit")) {
++        try ablitRows(init, a, a.in orelse {
++            std.debug.print("{s}", .{usage});
++            return 2;
++        }, out);
++        return 0;
++    }
+     if (std.mem.eql(u8, a.sub, "actq")) {
+         try actq(init, a.in orelse {
+             std.debug.print("{s}", .{usage});
+@@ -117,7 +131,7 @@ fn weights(init: std.process.Init, a: Args, out: []const u8) !void {
+     var ctx = try cuda.Context.init(&driver, 0);
+     defer ctx.deinit();
+ 
+-    const embed_host = if (init.environ_map.get(embed_host_env)) |v| std.mem.eql(u8, v, "1") else false;
++    const embed_host = try environment.read(bool, embed_host_env, false);
+     const o: ink2.budget.Options = .{ .context = dev_context, .streams = 1, .chunk_rows = dev_chunk_rows, .embed_host = embed_host, .layers = a.layers };
+     var w = try ink2.weights.load(init.gpa, init.io, ink2.weights.deviceUploader(ctx.d), model, o, device_limit);
+     defer w.deinit();
+@@ -257,6 +271,46 @@ fn putDevice(gpa: std.mem.Allocator, rows_out: *ink2.check_rows.Writer, buf: *cu
+     try rows_out.put(name, dtype, shape, host);
+ }
+ 
++const ablit_y_name = "y.bf16";
++
++/// DIR/y.bf16 ([N, 2304]) through the edit file's layer `--layer`, scales times `--mult`; the result is written as y.
++fn ablitRows(init: std.process.Init, a: Args, in: []const u8, out: []const u8) !void {
++    const gpa = init.gpa;
++    const io = init.io;
++    const file_path = a.file orelse return error.Usage;
++    const layer = a.layer orelse return error.Usage;
++    const hidden = loop_hidden;
++    var driver = try cuda.Driver.open();
++    defer driver.close();
++    var ctx = try cuda.Context.init(&driver, 0);
++    defer ctx.deinit();
++    var stream = try cuda.Stream.init(ctx.d, true);
++    defer stream.deinit();
++    var k = try ink2.loop_kernels.Kernels.load(ctx.d);
++    defer k.unload();
++
++    const edit = try ink2.ablit.load(gpa, io, file_path, hidden, ink2_layers);
++    defer edit.deinit(gpa);
++    var st = try ink2.ablit.upload(gpa, ctx.d, edit, a.mult);
++    defer ink2.ablit.close(&st, gpa);
++
++    const in_dir = try std.Io.Dir.cwd().openDir(io, in, .{});
++    defer in_dir.close(io);
++    const y_host = try in_dir.readFileAlloc(io, ablit_y_name, gpa, .limited(loop_max_rows * hidden * 2 + 1));
++    defer gpa.free(y_host);
++    if (y_host.len == 0 or y_host.len % (hidden * 2) != 0) return error.ShapeMismatch;
++    const rows = y_host.len / (hidden * 2);
++    var y = try cuda.DeviceBuffer.fromHost(ctx.d, y_host);
++    defer y.free();
++    try ink2.ablit.apply(&k, &st, stream, layer, y.ptr, rows, hidden);
++    try stream.synchronize();
++
++    var rows_out = try ink2.check_rows.Writer.init(gpa, io, out);
++    defer rows_out.deinit();
++    try putDevice(gpa, &rows_out, &y, "y", .{}, .bf16, &.{ rows, hidden });
++    try rows_out.finish();
++}
++
+ const moe_x_name = "x.bf16";
+ const moe_max_rows = 16;
+ 
+@@ -282,7 +336,7 @@ fn moe(init: std.process.Init, a: Args, in: []const u8, out: []const u8) !void {
+     var op = try ink2.ops.Kernels.load(ctx.d);
+     defer op.unload();
+ 
+-    const embed_host = if (init.environ_map.get(embed_host_env)) |v| std.mem.eql(u8, v, "1") else false;
++    const embed_host = try environment.read(bool, embed_host_env, false);
+     const o: ink2.budget.Options = .{ .context = dev_context, .streams = 1, .chunk_rows = dev_chunk_rows, .embed_host = embed_host, .layers = a.layers };
+     var w = try ink2.weights.load(gpa, io, ink2.weights.deviceUploader(ctx.d), model, o, device_limit);
+     defer w.deinit();
+@@ -312,8 +366,6 @@ fn moe(init: std.process.Init, a: Args, in: []const u8, out: []const u8) !void {
+     try rows_out.finish();
+ }
+ 
+-const loop_hidden = 2304;
+-const loop_max_rows = 4096;
+ 
+ /// DIR/name must hold exactly `bytes`; returns it on the device.
+ fn uploadFile(d: *const cuda.Driver, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, bytes: usize) !cuda.DeviceBuffer {
+@@ -343,7 +395,7 @@ fn loopLayer(init: std.process.Init, a: Args, in: []const u8, out: []const u8) !
+     var k = try lk.Kernels.load(ctx.d);
+     defer k.unload();
+ 
+-    const embed_host = if (init.environ_map.get(embed_host_env)) |v| std.mem.eql(u8, v, "1") else false;
++    const embed_host = try environment.read(bool, embed_host_env, false);
+     const o: ink2.budget.Options = .{ .context = dev_context, .streams = 1, .chunk_rows = dev_chunk_rows, .embed_host = embed_host, .layers = .{ .first = layer, .last = layer } };
+     var w = try ink2.weights.load(gpa, io, ink2.weights.deviceUploader(ctx.d), model, o, device_limit);
+     defer w.deinit();
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index 0ffa482f2c..7ccdd15d2c 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -14,6 +14,7 @@ pub const weights = @import("weights.zig");
+ pub const moe = @import("moe.zig");
+ pub const bank = @import("bank.zig");
+ pub const proc_status = @import("proc_status.zig");
++pub const ablit = @import("ablit.zig");
+ 
+ /// config.json's name in the release.
+ pub const model_type = "inkling2";
+@@ -33,4 +34,5 @@ test {
+     _ = moe;
+     _ = bank;
+     _ = proc_status;
++    _ = ablit;
+ }
+diff --git a/zig/src/families/inkling2/loop_kernels.zig b/zig/src/families/inkling2/loop_kernels.zig
+index 729b6506f8..575e041a66 100644
+--- a/zig/src/families/inkling2/loop_kernels.zig
++++ b/zig/src/families/inkling2/loop_kernels.zig
+@@ -39,6 +39,7 @@ pub const Kernels = struct {
+     msg: cuda.Function,
+     ctl_down: cuda.Function,
+     ctl_blend: cuda.Function,
++    ablit: cuda.Function,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -60,6 +61,7 @@ pub const Kernels = struct {
+             .msg = try mod.function("tf_ink2l_msg"),
+             .ctl_down = try mod.function("tf_ink2l_ctl_down"),
+             .ctl_blend = try mod.function("tf_ink2l_ctl_blend"),
++            .ablit = try mod.function("tf_ink2l_ablit"),
+         };
+     }
+ 
+@@ -207,7 +209,7 @@ test "actq launches one block a row and refuses a width off the block" {
+             return .{ .d = drv, .handle = @ptrFromInt(i) };
+         }
+     };
+-    const k: Kernels = .{ .mod = .{ .d = &d, .handle = null }, .fill = fun.of(&d, 1), .actq_nvfp4 = fun.of(&d, 2), .actq_mxfp8 = fun.of(&d, 3), .actq_nvfp4_codes = fun.of(&d, 4), .actq_mxfp8_codes = fun.of(&d, 5), .ex_gu_nvfp4 = fun.of(&d, 6), .ex_gu_mxfp8 = fun.of(&d, 7), .ex_down_nvfp4 = fun.of(&d, 8), .ex_down_mxfp8 = fun.of(&d, 9), .situ = fun.of(&d, 10), .ex_sum = fun.of(&d, 11), .msg = fun.of(&d, 12), .ctl_down = fun.of(&d, 13), .ctl_blend = fun.of(&d, 14) };
++    const k: Kernels = .{ .mod = .{ .d = &d, .handle = null }, .fill = fun.of(&d, 1), .actq_nvfp4 = fun.of(&d, 2), .actq_mxfp8 = fun.of(&d, 3), .actq_nvfp4_codes = fun.of(&d, 4), .actq_mxfp8_codes = fun.of(&d, 5), .ex_gu_nvfp4 = fun.of(&d, 6), .ex_gu_mxfp8 = fun.of(&d, 7), .ex_down_nvfp4 = fun.of(&d, 8), .ex_down_mxfp8 = fun.of(&d, 9), .situ = fun.of(&d, 10), .ex_sum = fun.of(&d, 11), .msg = fun.of(&d, 12), .ctl_down = fun.of(&d, 13), .ctl_blend = fun.of(&d, 14), .ablit = fun.of(&d, 15) };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     try actNvfp4(&k, s, 0x1000, 0x2000, 64, 2304);
+     try std.testing.expectEqual(@as(u32, 64), Fake.grid_x);
+@@ -239,7 +241,7 @@ test "expert stages pick the format's kernel and launch a block a pair by column
+             return .{ .d = drv, .handle = @ptrFromInt(i) };
+         }
+     };
+-    const k: Kernels = .{ .mod = .{ .d = &d, .handle = null }, .fill = fun.of(&d, 1), .actq_nvfp4 = fun.of(&d, 2), .actq_mxfp8 = fun.of(&d, 3), .actq_nvfp4_codes = fun.of(&d, 4), .actq_mxfp8_codes = fun.of(&d, 5), .ex_gu_nvfp4 = fun.of(&d, 6), .ex_gu_mxfp8 = fun.of(&d, 7), .ex_down_nvfp4 = fun.of(&d, 8), .ex_down_mxfp8 = fun.of(&d, 9), .situ = fun.of(&d, 10), .ex_sum = fun.of(&d, 11), .msg = fun.of(&d, 12), .ctl_down = fun.of(&d, 13), .ctl_blend = fun.of(&d, 14) };
++    const k: Kernels = .{ .mod = .{ .d = &d, .handle = null }, .fill = fun.of(&d, 1), .actq_nvfp4 = fun.of(&d, 2), .actq_mxfp8 = fun.of(&d, 3), .actq_nvfp4_codes = fun.of(&d, 4), .actq_mxfp8_codes = fun.of(&d, 5), .ex_gu_nvfp4 = fun.of(&d, 6), .ex_gu_mxfp8 = fun.of(&d, 7), .ex_down_nvfp4 = fun.of(&d, 8), .ex_down_mxfp8 = fun.of(&d, 9), .situ = fun.of(&d, 10), .ex_sum = fun.of(&d, 11), .msg = fun.of(&d, 12), .ctl_down = fun.of(&d, 13), .ctl_blend = fun.of(&d, 14), .ablit = fun.of(&d, 15) };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const g: ExpertGemm = .{ .w = 1, .scale = 2 };
+     try expertGateUp(&k, s, .nvfp4, 0, 0, g, 0, 4, 2304, 2304);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b88cbd6c0e..2489984aec 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -61,6 +61,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_MTP_DRAFTS", .scope = .cuda, .kind = .u32, .forms = "a whole number from 0 to 4294967295 (clamped to the drafter's window)" },
+     .{ .name = "TF_DSPINE_WINDOW", .scope = .cuda, .kind = .size, .min = 16, .max = 8192, .forms = "a whole row count from 16 to 8192, at most the DSpine drafter's own sliding_window" },
+     .{ .name = "TF_DRAFT_NODES", .scope = .cuda, .kind = .size, .forms = "a whole nonnegative native-size node count (capped by the drafter's window)" },
++    .{ .name = "TF_INK2_ABLIT", .scope = .cuda, .kind = .path, .forms = "an Inkling 2 residual-edit file path without control characters (empty or 0 disables)" },
++    .{ .name = "TF_INK2_ABLIT_SCALE", .scope = .cuda, .kind = .positive_real, .trim = " \t", .max = 16, .forms = "a decimal multiplier above 0 and at most 16 for every Inkling 2 edit scale (default 1)" },
++    .{ .name = "TF_INK2_EMBED_HOST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 gathers Inkling 2 embedding rows from the mapped checkpoint on the host; default 0)" },
+     .{ .name = "TF_QMMF_HALF_BELOW", .scope = .cuda, .kind = .size, .forms = "a whole nonnegative native-size block count (0 disables half tiles)" },
+     // Qwen 3.5 CUDA and HIP settings, read through this table:
+     .{ .name = "TENSORFOLD_MEMORY_RESERVE_GIB", .scope = .cuda, .kind = .real, .forms = "a finite GiB amount (the HIP admission's floor and the memory's size still bound it)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 353ae012e9..c127e706ee 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -97,6 +97,10 @@ const valid = [_]Case{
+     .{ .name = "TF_DRAFT_NODES", .raw = "0", .n = 0 },
+     .{ .name = "TF_DRAFT_NODES", .raw = "64", .n = 64 },
+     .{ .name = "TF_QMMF_HALF_BELOW", .raw = "0", .n = 0 },
++    .{ .name = "TF_INK2_ABLIT", .raw = "/edit/ablit.bin", .n = 0 },
++    .{ .name = "TF_INK2_ABLIT_SCALE", .raw = "2.5", .n = @bitCast(@as(f64, 2.5)) },
++    .{ .name = "TF_INK2_ABLIT_SCALE", .raw = "16", .n = @bitCast(@as(f64, 16.0)) },
++    .{ .name = "TF_INK2_EMBED_HOST", .raw = "1", .n = 1 },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "0", .n = 0 },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "1", .n = 1 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
