@@ -45,6 +45,9 @@ start. No separate build step is necessary. Put `tensorfold-tp2/src` on
 
 ## The edit file
 
+This directory holds the deployed edit file, `abliteration-edit.bin` (41,296 bytes,
+sha256 `de9da097af31853d1f39c9d131528ecf330751fcec55b7e6a307d560b7a115ed`).
+
 `TF_DS_ABLIT` reads one little-endian binary file. The file has a header,
 the basis and the scales:
 

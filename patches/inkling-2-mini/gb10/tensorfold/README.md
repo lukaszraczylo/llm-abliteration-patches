@@ -68,6 +68,9 @@ GitHub release) next to `bin/`. Then set `LD_LIBRARY_PATH` to that folder.
 
 ## The edit file
 
+This directory holds the deployed edit file, `ablit.bin` (18,548 bytes,
+sha256 `6aafe775ee3115113438a2a87c536e0f029995523c836cb904964e4cac9878ed`).
+
 `TF_INK2_ABLIT` reads one little-endian binary file. The file has a header,
 the basis and the scales:
 

@@ -22,6 +22,7 @@ The `qwen4` tag can change. Pin the image by its digest.
 | `vllm_ablit/__init__.py` | `register()`: reads the variables, loads the edit and installs the wrappers. |
 | `vllm_ablit/edit.py` | Parser for the edit files (`TFQ27A01`, `TFQ4AB02`, `TFQ27AK1`) and the projection. |
 | `vllm_ablit/patch.py` | Wraps the token mixer and the MLP of each supported decoder layer. |
+| `qwen4-ablit-u16-28.bin` | The deployed edit file. See [The edit file](#the-edit-file). |
 | `tools/directions.py` | Computes an edit file and measures it. See [Make the edit file](#make-the-edit-file). |
 | `tools/ablit_capture.py` | A second vLLM plugin that records the layer inputs for `directions.py capture`. |
 
@@ -65,6 +66,9 @@ Thus the edit sits after the projection and before the residual add. Layer
 `i` reads file layer `i`.
 
 ## The edit file
+
+This directory holds the deployed edit file, `qwen4-ablit-u16-28.bin` (65,876 bytes,
+sha256 `b217df4b7082dc623b4c879c64c61817e566bd722a7b256515d82c7a47051e08`).
 
 `VLLM_ABLIT_FILE` reads one little-endian `TFQ27AK1` file:
 
@@ -130,7 +134,7 @@ record the errors:
 - No fp8 indexer KV, because Triton fp8e4nv is not supported on SM80.
 
 ```sh
-export VLLM_ABLIT_FILE=/ablit/qwen4-ablit.bin
+export VLLM_ABLIT_FILE=/ablit/qwen4-ablit-u16-28.bin
 export VLLM_ABLIT_SCALE=1.5
 vllm serve Qwen/Qwen4-35B-A3B-FP8 \
   --tensor-parallel-size=1 \

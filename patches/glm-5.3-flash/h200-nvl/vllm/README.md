@@ -20,6 +20,7 @@ draft layer. The model weights stay unchanged.
 | `vllm_ablit/__init__.py` | `register()`: reads the variables, loads the edit and installs the wrappers. |
 | `vllm_ablit/edit.py` | Parser for the edit files (`TFQ27A01`, `TFQ4AB02`, `TFQ27AK1`) and the projection. |
 | `vllm_ablit/patch.py` | Wraps the token mixer and the MLP of each supported decoder layer. |
+| `glm53-ablit-u2024.bin` | The deployed edit file. See [The edit file](#the-edit-file). |
 | `tools/directions.py` | Computes an edit file and measures it. See [Make the edit file](#make-the-edit-file). |
 | `tools/ablit_capture.py` | A second vLLM plugin that records the layer inputs for `directions.py capture`. |
 
@@ -65,6 +66,9 @@ the plugin edits both of its sites with the basis of file layer 44.
 
 ## The edit file
 
+This directory holds the deployed edit file, `glm53-ablit-u2024.bin` (65,916 bytes,
+sha256 `5890f6fd03cabf06b8b054d323cc6060a86e61ce3387d9c76c348656bda0254a`).
+
 `VLLM_ABLIT_FILE` reads one little-endian `TFQ27AK1` file. The
 [Qwen4 README](../../../qwen4-35b-a3b/a100-80gb/vllm/README.md#the-edit-file)
 gives the layout. For this model:
@@ -109,7 +113,7 @@ zero.
 ## Run
 
 ```sh
-export VLLM_ABLIT_FILE=/ablit/glm53-ablit.bin
+export VLLM_ABLIT_FILE=/ablit/glm53-ablit-u2024.bin
 export VLLM_ABLIT_SCALE=1.6
 export VLLM_ABLIT_MTP_SCALE=1.6
 vllm serve canada-quant/GLM-5.3-Flash-W4A16-MTP \

@@ -53,6 +53,9 @@ To remove the patch, run `vllm_ablit.py revert --vllm-dir "$VLLM_PKG_DIR"`.
 
 ## The edit file
 
+This directory holds the deployed edit file, `abliteration-edit.bin` (41,296 bytes,
+sha256 `de9da097af31853d1f39c9d131528ecf330751fcec55b7e6a307d560b7a115ed`).
+
 The file uses the `TFABL001` format of the TensorFold Python and Zig
 engines. The same 41,296-byte file works in all three. See the format table
 in [`../tensorfold-python/README.md`](../tensorfold-python/README.md#the-edit-file).

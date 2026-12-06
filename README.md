@@ -49,11 +49,11 @@ Notes:
 
 - The Inkling 2 Mini patches need the Inkling 2 port series of TensorFold. This repository does not include that series.
 - One edit file format can serve more than one engine. A `TFQ27A01` file works in TensorFold and in the vLLM plugin. A `TFABL001` file works in the TensorFold Python engine, the TensorFold Zig engine and vLLM.
-- DeepSeek-V4.1-Flash on GB10 with the TensorFold Zig engine (`TF_DS_ABLIT`) also runs with an edit. Its code is in a prebuilt engine image, so this repository has no patch for it.
+- DeepSeek-V4.1-Flash on GB10 with the TensorFold Zig engine (`TF_DS_ABLIT`) also runs with an edit. Its code is in a prebuilt engine image, so this repository has no patch for it. It reads the same `abliteration-edit.bin` as the two DeepSeek directories.
 
 ## Edit files
 
-This repository holds no edit files. Each engine README gives the binary
+Each patch directory holds the deployed edit file. Each engine README gives the binary
 format, the size checks and the shape that the loader expects. All loaders
 reject a file with a wrong size, magic or shape, a value that is not finite,
 a negative scale, or a basis that is not orthonormal.

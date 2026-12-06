@@ -50,6 +50,9 @@ GitHub release) next to `bin/`. Then set `LD_LIBRARY_PATH` to that folder.
 
 ## The edit file
 
+This directory holds the deployed edit file, `q27-ablit-huihui.bin` (41,488 bytes,
+sha256 `e48476ab8d66b59c3e50bbf15175f408e5a560495f293adc33981ee083788ac3`).
+
 `TF_Q27_ABLIT` reads one little-endian binary file. The file has a header,
 the basis and the scales:
 
@@ -77,7 +80,7 @@ can be any unit vector orthogonal to the first.
 ## Run
 
 ```sh
-export TF_Q27_ABLIT=/ablit/q27-ablit.bin
+export TF_Q27_ABLIT=/ablit/q27-ablit-huihui.bin
 export TF_Q27_ABLIT_SCALE=1.3
 tensorfold-native serve /models/qwen27 --name Qwen3.8-27B --host 0.0.0.0 --port 8000
 ```

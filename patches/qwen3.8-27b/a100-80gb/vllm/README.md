@@ -20,6 +20,7 @@ stay unchanged.
 | `vllm_ablit/__init__.py` | `register()`: reads the variables, loads the edit and installs the wrappers. |
 | `vllm_ablit/edit.py` | Parser for the edit files (`TFQ27A01`, `TFQ4AB02`, `TFQ27AK1`) and the projection. |
 | `vllm_ablit/patch.py` | Wraps the token mixer and the MLP of each supported decoder layer. |
+| `q27-ablit-huihui.bin` | The deployed edit file. See [The edit file](#the-edit-file). |
 
 The plugin is not a diff. vLLM loads it in every process before the model
 build. The same plugin code is in the Qwen4 and GLM-5.3-Flash directories.
@@ -63,6 +64,9 @@ add. Layer `i` reads file layer `i`.
 
 ## The edit file
 
+This directory holds the deployed edit file, `q27-ablit-huihui.bin` (41,488 bytes,
+sha256 `e48476ab8d66b59c3e50bbf15175f408e5a560495f293adc33981ee083788ac3`).
+
 The plugin reads the `TFQ27A01` format of the TensorFold Qwen3.8-27B patch.
 The same file works in both engines. See the format table in
 [`../../gb10/tensorfold/README.md`](../../gb10/tensorfold/README.md#the-edit-file).
@@ -76,7 +80,7 @@ The plugin does not wrap a site with scale 0.
 ## Run
 
 ```sh
-export VLLM_ABLIT_FILE=/ablit/q27-ablit.bin
+export VLLM_ABLIT_FILE=/ablit/q27-ablit-huihui.bin
 export VLLM_ABLIT_SCALE=1.3
 export VLLM_ABLIT_MTP_SCALE=1.3
 vllm serve Inferact/Qwen3.8-27B-NVFP4 --tensor-parallel-size 1 \
