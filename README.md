@@ -28,23 +28,22 @@ The engine multiplies every scale by a value from an environment variable.
 The directory layout is `patches/<model>/<gpu>/<engine>/`. Each directory has
 a `README.md` that tells you how to apply the patch and run the engine.
 
-Three models use the same vLLM plugin. The plugin is in
-[`plugins/vllm-ablit`](plugins/vllm-ablit/README.md), and their directories
-hold only a `README.md` with the model-specific steps.
+Three vLLM directories (Qwen3.8-27B, Qwen4-35B-A3B and GLM-5.3-Flash) hold
+the same `vllm_ablit` plugin. Each directory has a full copy, so you can use
+it alone.
 
 | Model | GPU | Engine | Edit file | Status | Directory |
 |-------|-----|--------|-----------|--------|-----------|
-| Qwen3.8-27B (MLX 4-bit) | NVIDIA GB10 | TensorFold `v1.3.5` (Zig) | `TFQ27A01`, rank 2 | Declared, scaled to 0 | [`patches/qwen3.8-27b/gb10/tensorfold`](patches/qwen3.8-27b/gb10/tensorfold/README.md) |
-| Qwen3.8-27B (NVFP4) | NVIDIA A100 80GB PCIe | vLLM `v0.34.0` (plugin) | `TFQ27A01`, rank 2 | In service | [`patches/qwen3.8-27b/a100-80gb/vllm`](patches/qwen3.8-27b/a100-80gb/vllm/README.md) |
+| Qwen3.8-27B (MLX 4-bit) | NVIDIA GB10 | TensorFold `v1.3.5` (Zig) | `TFQ27A01`, rank 2 | Parked (0 replicas) | [`patches/qwen3.8-27b/gb10/tensorfold`](patches/qwen3.8-27b/gb10/tensorfold/README.md) |
+| Qwen3.8-27B (NVFP4) | NVIDIA A100 80GB PCIe | vLLM `v0.34.0` (plugin) | `TFQ27A01`, rank 2 | Parked (0 replicas) | [`patches/qwen3.8-27b/a100-80gb/vllm`](patches/qwen3.8-27b/a100-80gb/vllm/README.md) |
 | Qwen4-35B-A3B (FP8) | NVIDIA A100 80GB PCIe | vLLM `qwen4` image (plugin) | `TFQ27AK1`, rank 8 | In service | [`patches/qwen4-35b-a3b/a100-80gb/vllm`](patches/qwen4-35b-a3b/a100-80gb/vllm/README.md) |
 | GLM-5.3-Flash (W4A16) | 2 × NVIDIA H200 NVL | vLLM `v0.34.0` (plugin) | `TFQ27AK1`, rank 4 | In service | [`patches/glm-5.3-flash/h200-nvl/vllm`](patches/glm-5.3-flash/h200-nvl/vllm/README.md) |
 | Inkling 2 Mini (NVFP4) | NVIDIA GB10 | TensorFold `46c6ee22` + Inkling 2 port (Zig) | `TFINK2A1`, rank 1-8 | In service | [`patches/inkling-2-mini/gb10/tensorfold`](patches/inkling-2-mini/gb10/tensorfold/README.md) |
 | DeepSeek-V4.1-Flash-1017 (EXL3 3.5bpw) | 2 × NVIDIA H200 NVL | TensorFold Python fork `af26d42b` | `TFABL001`, rank 2 | In service | [`patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python`](patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python/README.md) |
 | DeepSeek-V4.1-Flash-1017 | 2 × NVIDIA H200 NVL | vLLM `v0.32.0` (start-time text patch) | `TFABL001`, rank 2 | Parked (0 replicas) | [`patches/deepseek-v4.1-flash-1017/h200-nvl/vllm`](patches/deepseek-v4.1-flash-1017/h200-nvl/vllm/README.md) |
 
-"Status" is the deployment state on 2026-12-05. A parked deployment is
-kept in its manifests at 0 replicas. "Declared, scaled to 0" means that the
-manifest asks for 1 replica, but the cluster runs 0.
+"Status" is the deployment state in the manifests on 2026-12-06. A parked
+deployment is kept in its manifests at 0 replicas.
 
 Notes:
 
