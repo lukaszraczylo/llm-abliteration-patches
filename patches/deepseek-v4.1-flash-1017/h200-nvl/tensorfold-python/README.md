@@ -1,5 +1,9 @@
 # DeepSeek-V4.1-Flash-1017 · NVIDIA H200 NVL · TensorFold (Python engine)
 
+> d1 serves DeepSeek-V4.1-Flash-1214 since 2026-12-15. For the current setup, use
+> [`deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python`](../../../deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python/README.md).
+> This directory stays for the 1017 model. Do not use its edit file on 1214.
+
 Runtime abliteration for DeepSeek-V4.1-Flash-1017 on the TensorFold Python
 engine, with tensor parallelism over two GPUs (TP=2). The engine removes a
 rank-2 subspace from the outputs of `attn.wo_b` and `ffn.shared_experts.w2`

@@ -1,5 +1,9 @@
 # DeepSeek-V4.1-Flash-1017 · NVIDIA H200 NVL · vLLM
 
+> The 1214 edit file is not this edit file. The vLLM port is untested on 1214.
+> For the current d1 setup, see
+> [`deepseek-v4.1-flash-1214`](../../../deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python/README.md).
+
 Runtime abliteration for DeepSeek-V4.1-Flash-1017 in stock vLLM `v0.32.0`.
 This is a port of the TensorFold `TF_DS_ABLIT` edit. A start-time script
 patches the installed `vllm` package. The model weights stay unchanged.
