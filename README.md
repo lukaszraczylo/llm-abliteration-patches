@@ -39,17 +39,20 @@ it alone.
 | Qwen4-35B-A3B (FP8) | NVIDIA A100 80GB PCIe | vLLM `qwen4` image (plugin) | `TFQ27AK1`, rank 8 | In service | [`patches/qwen4-35b-a3b/a100-80gb/vllm`](patches/qwen4-35b-a3b/a100-80gb/vllm/README.md) |
 | GLM-5.3-Flash (W4A16) | 2 × NVIDIA H200 NVL | vLLM `v0.34.0` (plugin) | `TFQ27AK1`, rank 4 | In service | [`patches/glm-5.3-flash/h200-nvl/vllm`](patches/glm-5.3-flash/h200-nvl/vllm/README.md) |
 | Inkling 2 Mini (NVFP4) | NVIDIA GB10 | TensorFold `46c6ee22` + Inkling 2 port (Zig) | `TFINK2A1`, rank 1-8 | In service | [`patches/inkling-2-mini/gb10/tensorfold`](patches/inkling-2-mini/gb10/tensorfold/README.md) |
-| DeepSeek-V4.1-Flash-1017 (EXL3 3.5bpw) | 2 × NVIDIA H200 NVL | TensorFold Python fork `af26d42b` | `TFABL001`, rank 2 | In service | [`patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python`](patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python/README.md) |
+| DeepSeek-V4.1-Flash-1214 (EXL3 2.9bpw) | 2 × NVIDIA H200 NVL (d1) | TensorFold Python fork `af26d42b` + v3 pack patch | `TFABL001`, rank 2 | In service | [`patches/deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python`](patches/deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python/README.md) |
+| DeepSeek-V4.1-Flash-1214 (EXL3 v3 2.9bpw) | 2 × NVIDIA GB10 (home cluster) | TensorFold Zig `eee2a6df` (prebuilt image) | `TFABL001`, rank 2 | In service | [`patches/deepseek-v4.1-flash-1214/gb10/tensorfold-zig`](patches/deepseek-v4.1-flash-1214/gb10/tensorfold-zig/README.md) |
+| DeepSeek-V4.1-Flash-1017 (EXL3 3.5bpw) | 2 × NVIDIA H200 NVL | TensorFold Python fork `af26d42b` | `TFABL001`, rank 2 | Replaced by 1214 on 2026-12-15 | [`patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python`](patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python/README.md) |
 | DeepSeek-V4.1-Flash-1017 | 2 × NVIDIA H200 NVL | vLLM `v0.32.0` (start-time text patch) | `TFABL001`, rank 2 | Parked (0 replicas) | [`patches/deepseek-v4.1-flash-1017/h200-nvl/vllm`](patches/deepseek-v4.1-flash-1017/h200-nvl/vllm/README.md) |
 
-"Status" is the deployment state in the manifests on 2026-12-06. A parked
+"Status" is the deployment state in the manifests on 2026-12-17. A parked
 deployment is kept in its manifests at 0 replicas.
 
 Notes:
 
 - The Inkling 2 Mini patches need the Inkling 2 port series of TensorFold. This repository does not include that series.
 - One edit file format can serve more than one engine. A `TFQ27A01` file works in TensorFold and in the vLLM plugin. A `TFABL001` file works in the TensorFold Python engine, the TensorFold Zig engine and vLLM.
-- DeepSeek-V4.1-Flash on GB10 with the TensorFold Zig engine (`TF_DS_ABLIT`) also runs with an edit. Its code is in a prebuilt engine image, so this repository has no patch for it. It reads the same `abliteration-edit.bin` as the two DeepSeek directories.
+- The GB10 DeepSeek engine code is in a prebuilt image, so its directory holds the edit file and the settings, and no patch.
+- The 1214 edit file is not the 1017 edit file. Both have the `TFABL001` shape, but the 1214 basis is fitted on the 1214 weights. Do not swap them.
 
 ## Edit files
 
@@ -64,7 +67,7 @@ a negative scale, or a basis that is not orthonormal.
 | `TFQ27AK1` | Qwen4-35B-A3B, GLM-5.3-Flash | magic, `hidden`, `layers`, `rank` | `Q [rank, hidden]` (rank 1-64), scales `[layers, 2]` in `[0, 1]` |
 | `TFQ4AB02` | Any model of the vLLM plugin | magic, `hidden`, `layers` | `Q [layers, 2, hidden]`, scales `[layers, 2]` in `[0, 1]` |
 | `TFINK2A1` | Inkling 2 Mini | magic, `hidden`, `layers`, `rank` | `Q [hidden, rank]`, scales `[layers]` |
-| `TFABL001` | DeepSeek-V4.1-Flash | magic, `hidden`, `rank` | `Q [5120, 2]`, scales `[40, 2]` |
+| `TFABL001` | DeepSeek-V4.1-Flash (1017 and 1214) | magic, `hidden`, `rank` | `Q [5120, 2]`, scales `[40, 2]` |
 
 ## Licence
 

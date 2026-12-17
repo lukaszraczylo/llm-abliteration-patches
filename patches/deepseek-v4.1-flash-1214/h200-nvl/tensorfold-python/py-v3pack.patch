@@ -1,0 +1,392 @@
+diff -ruN --exclude=__pycache__ patchbase/src/tensorfold/families/deepseek_v41/cuda/dense.py patchtest/src/tensorfold/families/deepseek_v41/cuda/dense.py
+--- a/src/tensorfold/families/deepseek_v41/cuda/dense.py	1970-01-01 01:00:00
++++ b/src/tensorfold/families/deepseek_v41/cuda/dense.py	2026-12-15 01:16:31
+@@ -0,0 +1,51 @@
++"""A dense linear for the tensors a pack stores unquantised (the 1214 packs: ``engram.wkv``, ``attn.indexer.wk``)."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++import torch
++
++# The packs hold these weights as F16 whose values are all BF16-exact (checked on layers.1.engram.wkv and
++# layers.2.attn.indexer.wk of the 1214 2.9bpw pack), so BF16 loses nothing and matches the engine's activations.
++DENSE_DTYPE = torch.bfloat16
++DENSE_SUFFIX = ".weight"
++
++
++@dataclass
++class DenseLinear:
++    """y [M, N] = x [M, K] @ W^T, W kept as torch Linear stores it ([N, K], BF16). Any M; fp32 accumulation."""
++
++    weight: torch.Tensor
++
++    @classmethod
++    def from_cpu(cls, weight: torch.Tensor, device: str | torch.device = "cuda") -> DenseLinear:
++        if weight.dim() != 2:
++            raise ValueError(f"a dense linear needs a [N, K] weight, got {tuple(weight.shape)}")
++        return cls(weight.to(DENSE_DTYPE).contiguous().to(device))
++
++    @property
++    def n(self) -> int:
++        return self.weight.shape[0]
++
++    @property
++    def k(self) -> int:
++        return self.weight.shape[1]
++
++    @property
++    def words(self) -> torch.Tensor:
++        """The bytes the L2 prefetch forks read (the EXL3 linears' trellis words)."""
++
++        return self.weight
++
++    def __call__(self, x: torch.Tensor, out_dtype: torch.dtype = DENSE_DTYPE) -> torch.Tensor:
++        if x.dim() != 2 or x.shape[1] != self.k:
++            raise ValueError(f"x must be [M, {self.k}], got {tuple(x.shape)}")
++        x = x.to(DENSE_DTYPE)
++        wt = self.weight.t()
++        if out_dtype == DENSE_DTYPE:
++            return torch.mm(x, wt)
++        if out_dtype == torch.float32:
++            # one rounding, from the fp32 accumulator, as the EXL3 kernels write fp32 (a bf16 result cast up would round twice)
++            return torch.mm(x, wt, out_dtype=torch.float32) if x.is_cuda else x.float() @ wt.float()
++        raise ValueError(f"a dense linear returns bf16 or fp32, not {out_dtype}")
+diff -ruN --exclude=__pycache__ patchbase/src/tensorfold/families/deepseek_v41/cuda/model.py patchtest/src/tensorfold/families/deepseek_v41/cuda/model.py
+--- a/src/tensorfold/families/deepseek_v41/cuda/model.py	2026-12-15 01:16:46
++++ b/src/tensorfold/families/deepseek_v41/cuda/model.py	2026-12-15 01:16:53
+@@ -22,6 +22,7 @@
+ from ..config import Cfg
+ from . import ablit as ablit_mod
+ from . import kernels as K
++from .dense import DenseLinear
+ from ..ops import (BF16, F32, EngramHasher, HostIds, RopeTables, fp4_qd, fp8_qd, hc_split_sinkhorn, rms_norm, rope_,
+                    sparse_attn)
+ 
+@@ -259,8 +260,10 @@
+ 
+ 
+ def mm(layer, x: torch.Tensor, out_dtype=BF16, ws: exl3_prefill.Workspace | None = None) -> torch.Tensor:
+-    """x [M, K] @ W: the row-invariant EXL3 linear up to 128 rows, the prompt GEMM beyond."""
++    """x [M, K] @ W: the row-invariant EXL3 linear up to 128 rows, the prompt GEMM beyond; a DenseLinear at any M."""
+ 
++    if isinstance(layer, DenseLinear):
++        return layer(x, out_dtype)
+     m = x.shape[0]
+     if EXACT_MM:
+         w = dequant_fp32(None, layer.suh, layer.svh, layer.k, layer.n, layer=layer)
+diff -ruN --exclude=__pycache__ patchbase/src/tensorfold/families/deepseek_v41/cuda/weights.py patchtest/src/tensorfold/families/deepseek_v41/cuda/weights.py
+--- a/src/tensorfold/families/deepseek_v41/cuda/weights.py	2026-10-19 15:57:20
++++ b/src/tensorfold/families/deepseek_v41/cuda/weights.py	2026-12-15 01:16:31
+@@ -24,6 +24,7 @@
+ from tensorfold.cuda.exl3.linear import Exl3Linear
+ 
+ from ..config import Cfg
++from .dense import DENSE_DTYPE, DENSE_SUFFIX, DenseLinear
+ 
+ 
+ class Shards:
+@@ -289,11 +290,46 @@
+     return out
+ 
+ 
+-def linear(sh: Shards, prefix: str, cols=None, rows=None) -> Exl3Linear:
+-    tr, suh, svh, cb = exl3_parts(sh, prefix, cols, rows)
+-    return Exl3Linear.from_tensors(tr, suh, svh, cb)
++def dense_part(sh: Shards, prefix: str, cols: tuple[int, int] | None = None,
++               rows: tuple[int, int] | None = None) -> torch.Tensor:
++    """CPU BF16 [N, K] of the dense ``prefix.weight`` (torch Linear layout), cut to the output columns ``cols`` (its
++    dim 0) and/or the input rows ``rows`` (its dim 1); kept in the rank cache."""
+ 
++    name = f"{prefix}{DENSE_SUFFIX}"
+ 
++    def make() -> torch.Tensor:
++        w = sh.get(name, rows=cols) if cols is not None else sh.get(name)
++        if rows is not None:
++            if not 0 <= rows[0] < rows[1] <= w.shape[1]:
++                raise ValueError(f"{name}: input rows {rows} outside K = {w.shape[1]}")
++            w = w[:, rows[0]:rows[1]]
++        return w.to(DENSE_DTYPE).contiguous()
++
++    return _kept(sh, f"{name}|dense|{cols}|{rows}", make)
++
++
++def linear(sh: Shards, prefix: str, cols=None, rows=None, dense_ok: bool = False,
++           device: str = "cuda") -> Exl3Linear | DenseLinear:
++    """The group's EXL3 linear, or (``dense_ok``, a pack that keeps it unquantised) its DenseLinear."""
++
++    if f"{prefix}.trellis" in sh:
++        tr, suh, svh, cb = exl3_parts(sh, prefix, cols, rows, device)
++        return Exl3Linear.from_tensors(tr, suh, svh, cb)
++    if dense_ok and f"{prefix}{DENSE_SUFFIX}" in sh:
++        return DenseLinear.from_cpu(dense_part(sh, prefix, cols, rows), device)
++    forms = f"{prefix}.trellis" + (f" or {prefix}{DENSE_SUFFIX}" if dense_ok else "")
++    raise KeyError(f"tensor {prefix!r} is not in the pack (looked for {forms})")
++
++
++def first_present(sh: Shards, *names: str) -> str:
++    """The first of ``names`` the pack holds."""
++
++    for name in names:
++        if name in sh:
++            return name
++    raise KeyError(f"none of the tensors {list(names)} is in the pack")
++
++
+ @dataclass
+ class Layer:
+     idx: int
+@@ -315,13 +351,13 @@
+     comp_norm: torch.Tensor | None = None
+     idx_wq_b: Exl3Linear | None = None
+     idx_proj: torch.Tensor | None = None     # [idx_heads, d] f32
+-    idx_wk: Exl3Linear | None = None
++    idx_wk: Exl3Linear | DenseLinear | None = None
+     idx_k_norm: torch.Tensor | None = None
+     gate_w: torch.Tensor | None = None       # [E, d] f32
+     gate_b: torch.Tensor | None = None       # [E] f32
+     gate_b_vl: torch.Tensor | None = None    # [E] f32: the bias image-span tokens pick experts with (attach_vl_bias)
+     experts: object = None                   # Exl3RoutedExperts: routed + the shared expert as the last entry
+-    engram_wkv: Exl3Linear | None = None     # local hash columns' input rows
++    engram_wkv: Exl3Linear | DenseLinear | None = None    # local hash columns' input rows
+     engram_qk: torch.Tensor | None = None    # q_weight * k_weight [hc, d] f32
+ 
+ 
+@@ -387,7 +423,7 @@
+         lay.idx_wq_b = linear(sh, f"{p}.attn.indexer.wq_b")
+         lay.idx_proj = plain(f"{p}.attn.indexer.weights_proj.weight", torch.float32)
+         if i in cfg.kv_sources:
+-            lay.idx_wk = linear(sh, f"{p}.attn.indexer.wk")
++            lay.idx_wk = linear(sh, f"{p}.attn.indexer.wk", dense_ok=True)
+             lay.idx_k_norm = plain(f"{p}.attn.indexer.k_norm.weight")
+     lay.gate_w = plain(f"{p}.ffn.gate.weight", torch.float16)
+     lay.gate_b = plain(f"{p}.ffn.gate.bias", torch.float32)
+@@ -413,7 +449,7 @@
+     if i in cfg.engram_layers:
+         n_cols = (cfg.engram_ngram - 1) * cfg.engram_heads
+         per = n_cols // world * cfg.engram_dim
+-        lay.engram_wkv = linear(sh, f"{p}.engram.wkv", rows=(rank * per, (rank + 1) * per))
++        lay.engram_wkv = linear(sh, f"{p}.engram.wkv", rows=(rank * per, (rank + 1) * per), dense_ok=True)
+         lay.engram_qk = (plain(f"{p}.engram.q_weight", torch.float32)
+                          * plain(f"{p}.engram.k_weight", torch.float32)).contiguous()
+     return lay
+@@ -473,8 +509,10 @@
+ 
+         blocks = [load_block(sh, cfg, f"mtp.{j}", cfg.n_layers + j, rank, world, cfg.dspark_routed) for j in range(n)]
+         w.dspark = DSparkWeights(blocks, linear(sh, "mtp.0.main_proj"), plain("mtp.0.main_norm.weight"),
+-                                 plain(f"{last}.norm.weight"), plain(f"{last}.markov_head.embed.weight"),
+-                                 plain(f"{last}.markov_head.head.weight"), plain(f"{last}.confidence_head.proj.weight"))
++                                 plain(f"{last}.norm.weight"), plain(first_present(sh, f"{last}.markov_head.embed.weight",
++                                                     f"{last}.markov_head.markov_w1.weight")),
++                                 plain(first_present(sh, f"{last}.markov_head.head.weight",
++                                                     f"{last}.markov_head.markov_w2.weight")), plain(f"{last}.confidence_head.proj.weight"))
+         log(f"[tensorfold] rank {rank}: DSpark ({n} stages) loaded, {torch.cuda.memory_allocated() / 2**30:.1f} GiB")
+     if sh.cache is not None:
+         reading = sh.cache.reading
+diff -ruN --exclude=__pycache__ patchbase/tests/test_dsv41_dense_pack.py patchtest/tests/test_dsv41_dense_pack.py
+--- a/tests/test_dsv41_dense_pack.py	1970-01-01 01:00:00
++++ b/tests/test_dsv41_dense_pack.py	2026-12-15 01:16:31
+@@ -0,0 +1,202 @@
++"""DeepSeek-V4.1 packs that keep engram.wkv / indexer.wk dense (the 1214 EXL3 packs): selection, slicing, aliases. No GPU."""
++
++import json
++import struct
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from tensorfold.families.deepseek_v41.cuda import weights as W
++from tensorfold.families.deepseek_v41.cuda.dense import DENSE_DTYPE, DenseLinear
++
++DT_NAMES = {torch.float16: "F16", torch.bfloat16: "BF16", torch.float32: "F32", torch.int16: "I16"}
++N_OUT, K_IN, WORLD = 8, 12, 2
++
++
++def write_shard(path, tensors: dict) -> None:
++    header, blobs, at = {}, [], 0
++    for name, t in tensors.items():
++        raw = t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes() if t.numel() else b""
++        header[name] = {"dtype": DT_NAMES[t.dtype], "shape": list(t.shape), "data_offsets": [at, at + len(raw)]}
++        blobs.append(raw)
++        at += len(raw)
++    head = json.dumps(header).encode()
++    path.write_bytes(struct.pack("<Q", len(head)) + head + b"".join(blobs))
++
++
++def bf16_exact_f16(*shape) -> torch.Tensor:
++    return torch.randn(*shape).to(torch.bfloat16).to(torch.float16)
++
++
++@pytest.fixture
++def dense_pack(tmp_path):
++    torch.manual_seed(0)
++    t = {
++        "layers.1.engram.wkv.weight": bf16_exact_f16(N_OUT, K_IN),
++        "layers.2.attn.indexer.wk.weight": bf16_exact_f16(4, 6),
++        "layers.2.attn.compressor.ape": torch.zeros(2, 6),
++        "mtp.2.markov_head.markov_w1.weight": torch.randn(5, 3).to(torch.bfloat16),
++        "mtp.2.markov_head.markov_w2.weight": torch.randn(5, 3).to(torch.float16),
++    }
++    write_shard(tmp_path / "model-00001-of-00001.safetensors", t)
++    (tmp_path / "config.json").write_text("{}")
++    return t, W.Shards(tmp_path)
++
++
++@pytest.mark.parametrize("rank", range(WORLD))
++def test_engram_rows_slice_the_input_dim_per_rank(dense_pack, rank):
++    t, sh = dense_pack
++    per = K_IN // WORLD
++    lin = W.linear(sh, "layers.1.engram.wkv", rows=(rank * per, (rank + 1) * per), dense_ok=True, device="cpu")
++    assert isinstance(lin, DenseLinear)
++    assert (lin.n, lin.k) == (N_OUT, per)
++    assert lin.weight.dtype == DENSE_DTYPE
++    ref = t["layers.1.engram.wkv.weight"][:, rank * per:(rank + 1) * per]
++    assert torch.equal(lin.weight.float(), ref.float())  # F16 -> BF16 is exact for BF16-valued weights
++
++
++def test_rank_slices_partition_the_full_product(dense_pack):
++    t, sh = dense_pack
++    x = torch.randn(3, K_IN).to(torch.bfloat16)
++    per = K_IN // WORLD
++    parts = [W.linear(sh, "layers.1.engram.wkv", rows=(r * per, (r + 1) * per), dense_ok=True, device="cpu")
++             for r in range(WORLD)]
++    total = sum(p(x[:, r * per:(r + 1) * per], torch.float32) for r, p in enumerate(parts))
++    ref = x.float() @ t["layers.1.engram.wkv.weight"].float().t()
++    torch.testing.assert_close(total, ref, rtol=1e-5, atol=1e-5)
++
++
++def test_indexer_wk_whole_and_cols(dense_pack):
++    t, sh = dense_pack
++    whole = W.linear(sh, "layers.2.attn.indexer.wk", dense_ok=True, device="cpu")
++    assert torch.equal(whole.weight.float(), t["layers.2.attn.indexer.wk.weight"].float())
++    half = W.linear(sh, "layers.2.attn.indexer.wk", cols=(2, 4), dense_ok=True, device="cpu")
++    assert torch.equal(half.weight.float(), t["layers.2.attn.indexer.wk.weight"][2:4].float())
++
++
++@pytest.mark.parametrize("m", [1, 5, 200])
++def test_dense_linear_math(m):
++    w = bf16_exact_f16(7, 16)
++    lin = DenseLinear.from_cpu(w, "cpu")
++    x = torch.randn(m, 16).to(torch.bfloat16)
++    ref = x.float() @ w.float().t()
++    out32 = lin(x, torch.float32)
++    assert out32.dtype == torch.float32
++    torch.testing.assert_close(out32, ref, rtol=1e-5, atol=1e-5)
++    out16 = lin(x)
++    assert out16.dtype == torch.bfloat16
++    torch.testing.assert_close(out16.float(), ref, rtol=2e-2, atol=2e-2)
++
++
++def test_dense_linear_rejects_bad_input():
++    lin = DenseLinear.from_cpu(torch.zeros(4, 8), "cpu")
++    with pytest.raises(ValueError, match="x must be"):
++        lin(torch.zeros(2, 9))
++    with pytest.raises(ValueError, match="bf16 or fp32"):
++        lin(torch.zeros(2, 8), torch.float16)
++
++
++class _StubExl3:
++    @staticmethod
++    def from_tensors(tr, suh, svh, cb):
++        return ("exl3", cb)
++
++
++def test_exl3_form_wins_when_present(tmp_path, monkeypatch):
++    write_shard(tmp_path / "model-00001-of-00001.safetensors", {
++        "a.trellis": torch.zeros(1, dtype=torch.int16), "a.suh": torch.zeros(1, dtype=torch.float16),
++        "a.svh": torch.zeros(1, dtype=torch.float16), "a.mul1": torch.zeros(1, dtype=torch.int16),
++        "a.weight": bf16_exact_f16(2, 2)})
++    sh = W.Shards(tmp_path)
++    monkeypatch.setattr(W, "Exl3Linear", _StubExl3)
++    monkeypatch.setattr(W, "exl3_parts", lambda sh, p, cols, rows, device: (None, None, None, "mul1"))
++    assert W.linear(sh, "a", dense_ok=True, device="cpu") == ("exl3", "mul1")
++    assert W.linear(sh, "a", device="cpu") == ("exl3", "mul1")
++
++
++def test_dense_needs_dense_ok(dense_pack):
++    _, sh = dense_pack
++    with pytest.raises(KeyError, match=r"layers\.1\.engram\.wkv.*trellis"):
++        W.linear(sh, "layers.1.engram.wkv", device="cpu")
++
++
++def test_tensor_in_neither_form_names_itself(dense_pack):
++    _, sh = dense_pack
++    with pytest.raises(KeyError, match=r"layers\.9\.engram\.wkv.*trellis.*\.weight"):
++        W.linear(sh, "layers.9.engram.wkv", dense_ok=True, device="cpu")
++    with pytest.raises(KeyError, match=r"layers\.9\.attn\.wq_a"):
++        W.linear(sh, "layers.9.attn.wq_a", device="cpu")
++
++
++def test_dense_rows_out_of_range_fails(dense_pack):
++    _, sh = dense_pack
++    with pytest.raises(ValueError, match="outside K"):
++        W.linear(sh, "layers.1.engram.wkv", rows=(6, K_IN + 6), dense_ok=True, device="cpu")
++
++
++def test_markov_alias(dense_pack):
++    t, sh = dense_pack
++    last = "mtp.2"
++    emb = W.first_present(sh, f"{last}.markov_head.embed.weight", f"{last}.markov_head.markov_w1.weight")
++    head = W.first_present(sh, f"{last}.markov_head.head.weight", f"{last}.markov_head.markov_w2.weight")
++    assert (emb, head) == (f"{last}.markov_head.markov_w1.weight", f"{last}.markov_head.markov_w2.weight")
++    assert torch.equal(sh.get(emb), t[emb])
++    assert sh.get(head).dtype == torch.float16
++
++
++def test_markov_v41_names_win_and_absence_fails(tmp_path):
++    write_shard(tmp_path / "model-00001-of-00001.safetensors", {
++        "mtp.2.markov_head.embed.weight": torch.zeros(2, 2, dtype=torch.bfloat16),
++        "mtp.2.markov_head.markov_w1.weight": torch.ones(2, 2, dtype=torch.bfloat16)})
++    sh = W.Shards(tmp_path)
++    assert W.first_present(sh, "mtp.2.markov_head.embed.weight",
++                           "mtp.2.markov_head.markov_w1.weight") == "mtp.2.markov_head.embed.weight"
++    with pytest.raises(KeyError, match="markov_w2"):
++        W.first_present(sh, "mtp.2.markov_head.head.weight", "mtp.2.markov_head.markov_w2.weight")
++
++
++def test_ape_is_never_read(dense_pack):
++    _, sh = dense_pack
++    assert "layers.2.attn.compressor.ape" in sh                       # in the pack, indexed, and left alone
++    real = sh.get
++    seen = []
++    sh.get = lambda name, rows=None: (seen.append(name), real(name, rows=rows))[1]
++    W.linear(sh, "layers.2.attn.indexer.wk", dense_ok=True, device="cpu")
++    W.linear(sh, "layers.1.engram.wkv", rows=(0, 6), dense_ok=True, device="cpu")
++    assert not any(n.endswith(".ape") for n in seen)
++
++
++def test_rank_cache_roundtrip_of_dense_slices(dense_pack, tmp_path):
++    t, sh = dense_pack
++    cache_dir, per = tmp_path / "cache", K_IN // WORLD
++    model_dir = sh.root
++
++    def load(rank):
++        s = W.Shards(model_dir)
++        s.cache = W.RankCache.open(str(cache_dir), model_dir, rank, WORLD, "test")
++        reading = s.cache.reading
++        lin = W.linear(s, "layers.1.engram.wkv", rows=(rank * per, (rank + 1) * per), dense_ok=True, device="cpu")
++        wk = W.linear(s, "layers.2.attn.indexer.wk", dense_ok=True, device="cpu")
++        assert s.cache.close(ok=True)
++        s.close()
++        return reading, lin, wk
++
++    first = load(1)
++    second = load(1)
++    assert (first[0], second[0]) == (False, True)                        # written, then read back
++    assert torch.equal(first[1].weight, second[1].weight)
++    assert torch.equal(first[2].weight, second[2].weight)
++    ref = t["layers.1.engram.wkv.weight"][:, per:2 * per]
++    assert torch.equal(second[1].weight.float(), ref.float())
++
++
++def test_mm_routes_dense_linears_at_every_row_count():
++    pytest.importorskip("triton")
++    from tensorfold.families.deepseek_v41.cuda.model import mm
++
++    w = bf16_exact_f16(7, 16)
++    lin = DenseLinear.from_cpu(w, "cpu")
++    for m in (1, 128, 129):
++        x = torch.randn(m, 16).to(torch.bfloat16)
++        torch.testing.assert_close(mm(lin, x, torch.float32), x.float() @ w.float().t(), rtol=1e-5, atol=1e-5)
