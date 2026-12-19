@@ -40,6 +40,7 @@ it alone.
 | GLM-5.3-Flash (W4A16) | 2 × NVIDIA H200 NVL | vLLM `v0.34.0` (plugin) | `TFQ27AK1`, rank 4 | In service | [`patches/glm-5.3-flash/h200-nvl/vllm`](patches/glm-5.3-flash/h200-nvl/vllm/README.md) |
 | Inkling 2 Mini (NVFP4) | NVIDIA GB10 | TensorFold `46c6ee22` + Inkling 2 port (Zig) | `TFINK2A1`, rank 1-8 | In service | [`patches/inkling-2-mini/gb10/tensorfold`](patches/inkling-2-mini/gb10/tensorfold/README.md) |
 | Muse Glimmer 1.5 30B (NVFP4) | NVIDIA GB10 | Flux Engine `f2d1eb43` + Muse Glimmer port series (Rust) | `abliteration_edit.safetensors`, rank 1 per site | Tested, not in service | [`patches/muse-glimmer-1.5-30b/gb10/flux-engine`](patches/muse-glimmer-1.5-30b/gb10/flux-engine) |
+| MiniCPM5-2B (Q4_K_M GGUF) | NVIDIA GB10 | llama.cpp `server-cuda13` (edit baked into the GGUF) | `q.npy` and `scales.json`, rank 1 | In service | [`patches/minicpm5-2b/gb10/llama-cpp`](patches/minicpm5-2b/gb10/llama-cpp) |
 | DeepSeek-V4.1-Flash-1214 (EXL3 2.9bpw) | 2 × NVIDIA H200 NVL (d1) | TensorFold Python fork `af26d42b` + v3 pack patch | `TFABL001`, rank 2 | In service | [`patches/deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python`](patches/deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python/README.md) |
 | DeepSeek-V4.1-Flash-1214 (EXL3 v3 2.9bpw) | 2 × NVIDIA GB10 (home cluster) | TensorFold Zig `eee2a6df` (prebuilt image) | `TFABL001`, rank 2 | In service | [`patches/deepseek-v4.1-flash-1214/gb10/tensorfold-zig`](patches/deepseek-v4.1-flash-1214/gb10/tensorfold-zig/README.md) |
 | DeepSeek-V4.1-Flash-1017 (EXL3 3.5bpw) | 2 × NVIDIA H200 NVL | TensorFold Python fork `af26d42b` | `TFABL001`, rank 2 | Replaced by 1214 on 2026-12-15 | [`patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python`](patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python/README.md) |
@@ -51,6 +52,7 @@ deployment is kept in its manifests at 0 replicas.
 Notes:
 
 - The Inkling 2 Mini patches need the Inkling 2 port series of TensorFold. This repository does not include that series.
+- The MiniCPM5-2B directory has no engine patch. llama.cpp has no runtime edit, so the directory holds the edit and a script that bakes it into a GGUF file. Serve the base GGUF to turn the edit off.
 - The Muse Glimmer patch needs the Muse Glimmer port series of Flux Engine. Patches `0001` to `0003` apply to upstream, and `0004` needs the port. This repository does not include that series.
 - One edit file format can serve more than one engine. A `TFQ27A01` file works in TensorFold and in the vLLM plugin. A `TFABL001` file works in the TensorFold Python engine, the TensorFold Zig engine and vLLM.
 - The GB10 DeepSeek engine code is in a prebuilt image, so its directory holds the edit file and the settings, and no patch.
