@@ -1,0 +1,83 @@
+From af51b21e5f9853c7fa030f8e61e72deb35223167 Mon Sep 17 00:00:00 2001
+From: Lukasz Raczylo <lukasz@raczylo.com>
+Date: Sat, 19 Dec 2026 00:38:47 +0000
+Subject: [PATCH 1/4] feat(glimmer): add the rank-1 abliteration rows kernel
+
+glimmer_ablit_rows_bf16 computes y - s * v * (v . y) on a BF16 [rows,
+hidden] sublayer output in place, one block per row, with an FP32 dot
+product in a fixed reduction order that a host reference can replay.
+Based on the clef-mode qwen4_ablit design; only the rank-1 per-writer
+form is needed here. The kernel lives in the muse-glimmer-30b target, so
+no other model builds it.
+
+The PTX ISA and zero-spill check needs nvcc and has not run on this change.
+---
+ .../muse-glimmer-30b/nvfp4/glimmer_ablit.cu   | 56 +++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+ create mode 100644 kernels/gb10/muse-glimmer-30b/nvfp4/glimmer_ablit.cu
+
+diff --git a/kernels/gb10/muse-glimmer-30b/nvfp4/glimmer_ablit.cu b/kernels/gb10/muse-glimmer-30b/nvfp4/glimmer_ablit.cu
+new file mode 100644
+index 0000000..1368390
+--- /dev/null
++++ b/kernels/gb10/muse-glimmer-30b/nvfp4/glimmer_ablit.cu
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Runtime abliteration of a Muse Glimmer sublayer output (rank 1 per writer):
++//
++//     y <- y - s * v * (v . y)
++//
++// v is a unit vector of the layer's o_proj (attention) or down_proj (MLP)
++// output space; s already includes FLUX_GLIMMER_ABLIT_SCALE. The edit runs on
++// the BF16 [rows, hidden] output in place, before the post-sublayer norm.
++//
++// One block per row. The dot product runs in FP32 and rounds once to BF16 at
++// the end. Multiplies and adds are explicit round-to-nearest so the order is
++// the same with or without FMA contraction; the host reference in
++// `layers/glimmer_ablit/reference.rs` replays this order.
++//
++// Order: each thread sums its strided columns, the warp reduces by an
++// xor-shuffle tree, the eight warp totals add in warp order, then each column
++// subtracts s * (v * dot).
++
++#include <cuda_bf16.h>
++
++#define ABLIT_THREADS 256u
++#define ABLIT_WARPS (ABLIT_THREADS / 32u)
++
++extern "C" __global__ void __launch_bounds__(ABLIT_THREADS) glimmer_ablit_rows_bf16(
++    __nv_bfloat16* __restrict__ y,   // [rows, hidden], edited in place
++    const float* __restrict__ v,     // [hidden], unit norm
++    float scale,
++    unsigned int hidden) {
++    __shared__ float warp_dots[ABLIT_WARPS];
++
++    const unsigned int tid = threadIdx.x;
++    const unsigned int lane = tid & 31u;
++    const unsigned int warp = tid >> 5;
++    __nv_bfloat16* row = y + (unsigned long long)blockIdx.x * hidden;
++
++    float dot = 0.0f;
++    for (unsigned int c = tid; c < hidden; c += ABLIT_THREADS) {
++        dot = __fadd_rn(dot, __fmul_rn(v[c], __bfloat162float(row[c])));
++    }
++#pragma unroll
++    for (unsigned int offset = 16; offset > 0; offset >>= 1) {
++        dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffffu, dot, offset));
++    }
++    if (lane == 0) warp_dots[warp] = dot;
++    __syncthreads();
++
++    float total = 0.0f;
++#pragma unroll
++    for (unsigned int w = 0; w < ABLIT_WARPS; ++w) total = __fadd_rn(total, warp_dots[w]);
++
++    for (unsigned int c = tid; c < hidden; c += ABLIT_THREADS) {
++        const float x = __bfloat162float(row[c]);
++        row[c] = __float2bfloat16_rn(__fsub_rn(x, __fmul_rn(scale, __fmul_rn(v[c], total))));
++    }
++}
+-- 
+2.56.1
+

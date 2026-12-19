@@ -1,0 +1,909 @@
+From f66f65e29d25280aa9420a37697b7f102a328211 Mon Sep 17 00:00:00 2001
+From: Lukasz Raczylo <lukasz@raczylo.com>
+Date: Sat, 19 Dec 2026 00:45:46 +0000
+Subject: [PATCH 3/4] feat(glimmer): add the abliteration edit file reader and
+ device model
+
+Parse FLUX_GLIMMER_ABLIT and FLUX_GLIMMER_ABLIT_SCALE (off when unset,
+empty or 0). Read the safetensors edit file, require all 52 x 2 vectors of
+shape [6656, 1] with finite values and unit norm within 1e-4, and refuse
+a different hidden size or layer count. Upload the vectors once so the
+launch pointers stay fixed for CUDA graphs.
+
+Tests cover the edit math against hand-computed cases, a host replay of the
+kernel order, synthetic and real-layout files, and the real header layout
+from a committed header fixture. An ignored test reads the published file
+by HTTP Range requests.
+---
+ .../src/layers/glimmer_ablit/file.rs          | 159 +++++++
+ .../src/layers/glimmer_ablit/mod.rs           | 201 ++++++++
+ .../src/layers/glimmer_ablit/reference.rs     |  42 ++
+ .../src/layers/glimmer_ablit/tests.rs         | 430 ++++++++++++++++++
+ crates/spark-model/src/layers/mod.rs          |   1 +
+ test_data/muse_glimmer/ablit/header_meta.json |   1 +
+ 6 files changed, 834 insertions(+)
+ create mode 100644 crates/spark-model/src/layers/glimmer_ablit/file.rs
+ create mode 100644 crates/spark-model/src/layers/glimmer_ablit/mod.rs
+ create mode 100644 crates/spark-model/src/layers/glimmer_ablit/reference.rs
+ create mode 100644 crates/spark-model/src/layers/glimmer_ablit/tests.rs
+ create mode 100644 test_data/muse_glimmer/ablit/header_meta.json
+
+diff --git a/crates/spark-model/src/layers/glimmer_ablit/file.rs b/crates/spark-model/src/layers/glimmer_ablit/file.rs
+new file mode 100644
+index 0000000..a520e30
+--- /dev/null
++++ b/crates/spark-model/src/layers/glimmer_ablit/file.rs
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! Reader for the Glimmer abliteration edit file: a safetensors file with
++//! `V.layers.<i>.<attn|mlp>.V` (F32 `[hidden, 1]`, unit norm) and
++//! `V.layers.<i>.<attn|mlp>.s` (F32 `[1]`) for every layer. Other tensors in
++//! the file (`direction`, `gain.*`, `layers.*`) are provenance and ignored.
++
++use anyhow::{Result, bail, ensure};
++use serde_json::Value;
++
++use super::{SITES, Site};
++
++/// Largest header the reader accepts (the real file has 34 KB).
++pub(crate) const MAX_HEADER_BYTES: usize = 4 << 20;
++/// `|norm(V) - 1|` bound.
++pub(crate) const NORM_TOLERANCE: f64 = 1e-4;
++const VECTOR_PREFIX: &str = "V.layers.";
++
++/// The validated edit: one unit vector and one strength per `(layer, site)`.
++#[derive(Debug, Clone, PartialEq)]
++pub(crate) struct EditFile {
++    pub hidden: usize,
++    pub layers: usize,
++    /// `[layers * SITES, hidden]`, site-major within a layer.
++    pub vectors: Vec<f32>,
++    /// `[layers * SITES]`.
++    pub strengths: Vec<f32>,
++}
++
++pub(crate) fn vector_name(layer: usize, site: Site) -> String {
++    format!("{VECTOR_PREFIX}{layer}.{}.V", site.label())
++}
++
++pub(crate) fn strength_name(layer: usize, site: Site) -> String {
++    format!("{VECTOR_PREFIX}{layer}.{}.s", site.label())
++}
++
++fn entry<'a>(header: &'a Value, name: &str) -> Result<&'a Value> {
++    header
++        .get(name)
++        .ok_or_else(|| anyhow::anyhow!("tensor `{name}` is missing"))
++}
++
++fn offsets(entry: &Value, name: &str, shape: &[usize], data_len: usize) -> Result<(usize, usize)> {
++    ensure!(
++        entry.get("dtype").and_then(Value::as_str) == Some("F32"),
++        "tensor `{name}` must be F32"
++    );
++    let got: Option<Vec<usize>> = entry.get("shape").and_then(Value::as_array).map(|dims| {
++        dims.iter()
++            .filter_map(|d| d.as_u64().map(|d| d as usize))
++            .collect()
++    });
++    ensure!(
++        got.as_deref() == Some(shape),
++        "tensor `{name}` has shape {got:?}, expected {shape:?}"
++    );
++    let range = entry
++        .get("data_offsets")
++        .and_then(Value::as_array)
++        .and_then(|r| Some((r.first()?.as_u64()?, r.get(1)?.as_u64()?)));
++    let Some((begin, end)) = range else {
++        bail!("tensor `{name}` has no data_offsets");
++    };
++    let bytes = 4 * shape.iter().product::<usize>();
++    ensure!(
++        end.checked_sub(begin) == Some(bytes as u64) && end <= data_len as u64,
++        "tensor `{name}` data_offsets [{begin}, {end}) do not fit {bytes} bytes in {data_len}"
++    );
++    Ok((begin as usize, end as usize))
++}
++
++fn floats(data: &[u8], (begin, end): (usize, usize)) -> Vec<f32> {
++    data[begin..end]
++        .chunks_exact(4)
++        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++        .collect()
++}
++
++/// Split a safetensors blob into its header JSON and data section.
++pub(crate) fn split(bytes: &[u8]) -> Result<(Value, &[u8])> {
++    ensure!(
++        bytes.len() >= 8,
++        "file is shorter than a safetensors length prefix"
++    );
++    let n = u64::from_le_bytes(bytes[..8].try_into()?) as usize;
++    ensure!(
++        n <= MAX_HEADER_BYTES && bytes.len() - 8 >= n,
++        "safetensors header length {n} is invalid for a {} byte file",
++        bytes.len()
++    );
++    let header: Value = serde_json::from_slice(&bytes[8..8 + n])
++        .map_err(|e| anyhow::anyhow!("safetensors header is not JSON: {e}"))?;
++    ensure!(header.is_object(), "safetensors header is not an object");
++    Ok((header, &bytes[8 + n..]))
++}
++
++/// Highest `V.layers.<i>` index named in the header, to refuse a deeper model's file.
++fn deepest_layer(header: &Value) -> Option<usize> {
++    header
++        .as_object()?
++        .keys()
++        .filter_map(|k| {
++            k.strip_prefix(VECTOR_PREFIX)?
++                .split('.')
++                .next()?
++                .parse()
++                .ok()
++        })
++        .max()
++}
++
++/// Validate and read the edit for a model with `layers` layers of width `hidden`.
++pub(crate) fn parse(bytes: &[u8], hidden: usize, layers: usize) -> Result<EditFile> {
++    let (header, data) = split(bytes)?;
++    if let Some(deepest) = deepest_layer(&header) {
++        ensure!(
++            deepest < layers,
++            "the file edits layer {deepest}, the model has {layers} layers"
++        );
++    }
++    let mut vectors = Vec::with_capacity(layers * SITES * hidden);
++    let mut strengths = Vec::with_capacity(layers * SITES);
++    for layer in 0..layers {
++        for site in Site::ALL {
++            let vname = vector_name(layer, site);
++            let range = offsets(entry(&header, &vname)?, &vname, &[hidden, 1], data.len())
++                .map_err(|e| anyhow::anyhow!("{e} (hidden size {hidden})"))?;
++            let v = floats(data, range);
++            ensure!(
++                v.iter().all(|x| x.is_finite()),
++                "tensor `{vname}` has a non-finite value"
++            );
++            let norm = v
++                .iter()
++                .map(|&x| f64::from(x) * f64::from(x))
++                .sum::<f64>()
++                .sqrt();
++            ensure!(
++                (norm - 1.0).abs() <= NORM_TOLERANCE,
++                "tensor `{vname}` has norm {norm}, expected 1 within {NORM_TOLERANCE}"
++            );
++            let sname = strength_name(layer, site);
++            let s = floats(
++                data,
++                offsets(entry(&header, &sname)?, &sname, &[1], data.len())?,
++            )[0];
++            ensure!(s.is_finite(), "tensor `{sname}` is not finite");
++            vectors.extend_from_slice(&v);
++            strengths.push(s);
++        }
++    }
++    Ok(EditFile {
++        hidden,
++        layers,
++        vectors,
++        strengths,
++    })
++}
+diff --git a/crates/spark-model/src/layers/glimmer_ablit/mod.rs b/crates/spark-model/src/layers/glimmer_ablit/mod.rs
+new file mode 100644
+index 0000000..d10576b
+--- /dev/null
++++ b/crates/spark-model/src/layers/glimmer_ablit/mod.rs
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! Runtime abliteration of Muse Glimmer's two sublayer outputs.
++//!
++//! `FLUX_GLIMMER_ABLIT=<file>` removes one direction from each layer's
++//! attention output (after `o_proj`) and MLP output (after `down_proj`),
++//! `y <- y - s * V (V^T y)`, before the post-sublayer norm. Off by default.
++
++mod file;
++#[cfg(test)]
++mod reference;
++#[cfg(test)]
++mod tests;
++
++use std::io::Read;
++use std::path::{Path, PathBuf};
++
++use anyhow::{Context, Result, bail};
++use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
++use spark_runtime::kernel_args::KernelLaunch;
++
++pub(crate) use file::EditFile;
++
++pub(crate) const ENV_PATH: &str = "FLUX_GLIMMER_ABLIT";
++pub(crate) const ENV_SCALE: &str = "FLUX_GLIMMER_ABLIT_SCALE";
++const DEFAULT_SCALE: f32 = 1.0;
++const KERNEL_MODULE: &str = "glimmer_ablit";
++pub(crate) const KERNEL_NAME: &str = "glimmer_ablit_rows_bf16";
++pub(crate) const BLOCK_THREADS: u32 = 256;
++/// Writers per layer: the attention output and the MLP output.
++pub(crate) const SITES: usize = 2;
++/// Largest edit file read (the real file is 7 MB).
++const MAX_FILE_BYTES: u64 = 64 << 20;
++
++/// Which sublayer output of a layer an edit applies to.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Site {
++    Attn = 0,
++    Mlp = 1,
++}
++
++impl Site {
++    pub(crate) const ALL: [Site; SITES] = [Site::Attn, Site::Mlp];
++
++    pub(crate) fn label(self) -> &'static str {
++        match self {
++            Site::Attn => "attn",
++            Site::Mlp => "mlp",
++        }
++    }
++}
++
++/// One edit launch with every pointer fixed at load, so CUDA graphs stay valid.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Branch {
++    pub v: DevicePtr,
++    pub scale: f32,
++    pub hidden: u32,
++    pub kernel: KernelHandle,
++}
++
++impl Branch {
++    /// Edit `rows` BF16 rows at `y` in place.
++    pub(crate) fn launch(
++        &self,
++        gpu: &dyn GpuBackend,
++        y: DevicePtr,
++        rows: u32,
++        stream: u64,
++    ) -> Result<()> {
++        if rows == 0 {
++            return Ok(());
++        }
++        KernelLaunch::new(gpu, self.kernel)
++            .grid([rows, 1, 1])
++            .block([BLOCK_THREADS, 1, 1])
++            .arg_ptr(y)
++            .arg_ptr(self.v)
++            .arg_f32(self.scale)
++            .arg_u32(self.hidden)
++            .launch(stream)
++    }
++}
++
++/// `FLUX_GLIMMER_ABLIT` and `FLUX_GLIMMER_ABLIT_SCALE`, parsed.
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct Settings {
++    pub path: PathBuf,
++    pub multiplier: f32,
++}
++
++/// Parse the two env values. An unset, empty or "0" path turns the edit off.
++pub(crate) fn settings(path: Option<&str>, multiplier: Option<&str>) -> Result<Option<Settings>> {
++    let path = path.map(str::trim).unwrap_or_default();
++    if path.is_empty() || path == "0" {
++        return Ok(None);
++    }
++    let multiplier = match multiplier.map(str::trim).filter(|v| !v.is_empty()) {
++        None => DEFAULT_SCALE,
++        Some(raw) => raw
++            .parse::<f32>()
++            .ok()
++            .filter(|v| v.is_finite())
++            .with_context(|| format!("{ENV_SCALE}={raw:?} is not a finite number"))?,
++    };
++    Ok(Some(Settings {
++        path: PathBuf::from(path),
++        multiplier,
++    }))
++}
++
++fn env_value(name: &str) -> Result<Option<String>> {
++    match std::env::var(name) {
++        Ok(v) => Ok(Some(v)),
++        Err(std::env::VarError::NotPresent) => Ok(None),
++        Err(std::env::VarError::NotUnicode(_)) => bail!("{name} is not valid UTF-8"),
++    }
++}
++
++pub(crate) fn settings_from_env() -> Result<Option<Settings>> {
++    settings(
++        env_value(ENV_PATH)?.as_deref(),
++        env_value(ENV_SCALE)?.as_deref(),
++    )
++}
++
++/// Read and validate the edit file without reading past `MAX_FILE_BYTES`.
++pub(crate) fn read_file(path: &Path, hidden: usize, layers: usize) -> Result<EditFile> {
++    let mut bytes = Vec::new();
++    std::fs::File::open(path)
++        .with_context(|| format!("{ENV_PATH}: cannot open {}", path.display()))?
++        .take(MAX_FILE_BYTES + 1)
++        .read_to_end(&mut bytes)
++        .with_context(|| format!("{ENV_PATH}: cannot read {}", path.display()))?;
++    anyhow::ensure!(
++        bytes.len() as u64 <= MAX_FILE_BYTES,
++        "{ENV_PATH}: {} is larger than {MAX_FILE_BYTES} bytes",
++        path.display()
++    );
++    file::parse(&bytes, hidden, layers)
++        .map_err(|e| anyhow::anyhow!("{ENV_PATH}: {} refused: {e}", path.display()))
++}
++
++/// The edit on the device plus its effective per-(layer, site) scales.
++pub(crate) struct Model {
++    vectors: DevicePtr,
++    hidden: u32,
++    kernel: KernelHandle,
++    /// `[layers * SITES]`: the file's strength times the multiplier.
++    scales: Vec<f32>,
++}
++
++impl Model {
++    /// Upload `file` once. The buffer lives for the process, like layer weights.
++    pub(crate) fn upload(gpu: &dyn GpuBackend, file: &EditFile, multiplier: f32) -> Result<Self> {
++        let scales: Vec<f32> = file.strengths.iter().map(|s| s * multiplier).collect();
++        let kernel = gpu.kernel(KERNEL_MODULE, KERNEL_NAME).with_context(|| {
++            format!("{ENV_PATH}: kernel {KERNEL_MODULE}::{KERNEL_NAME} is not built")
++        })?;
++        let bytes: Vec<u8> = file.vectors.iter().flat_map(|v| v.to_le_bytes()).collect();
++        let vectors = gpu.alloc(bytes.len())?;
++        gpu.copy_h2d(&bytes, vectors)?;
++        Ok(Self {
++            vectors,
++            hidden: u32::try_from(file.hidden)?,
++            kernel,
++            scales,
++        })
++    }
++
++    /// The edit at `(layer, site)`; none when its effective scale is zero.
++    pub(crate) fn branch(&self, layer: usize, site: Site) -> Option<Branch> {
++        let slot = layer * SITES + site as usize;
++        let scale = *self.scales.get(slot)?;
++        (scale != 0.0).then(|| Branch {
++            v: self.vectors.offset(slot * self.hidden as usize * 4),
++            scale,
++            hidden: self.hidden,
++            kernel: self.kernel,
++        })
++    }
++}
++
++/// Load the edit named by the environment, or `None` when it is off.
++pub(crate) fn load_from_env(
++    gpu: &dyn GpuBackend,
++    hidden: usize,
++    layers: usize,
++) -> Result<Option<Model>> {
++    let Some(settings) = settings_from_env()? else {
++        return Ok(None);
++    };
++    let file = read_file(&settings.path, hidden, layers)?;
++    let model = Model::upload(gpu, &file, settings.multiplier)?;
++    tracing::info!(
++        "{ENV_PATH}: abliteration edit {} active, scale {} ({layers} layers x {SITES} sites)",
++        settings.path.display(),
++        settings.multiplier
++    );
++    Ok(Some(model))
++}
+diff --git a/crates/spark-model/src/layers/glimmer_ablit/reference.rs b/crates/spark-model/src/layers/glimmer_ablit/reference.rs
+new file mode 100644
+index 0000000..cd50130
+--- /dev/null
++++ b/crates/spark-model/src/layers/glimmer_ablit/reference.rs
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! Host replay of `glimmer_ablit_rows_bf16` in the kernel's arithmetic order.
++
++use super::BLOCK_THREADS;
++
++const WARP: usize = 32;
++
++pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
++    half::bf16::from_bits(bits).to_f32()
++}
++
++pub(crate) fn f32_to_bf16(v: f32) -> u16 {
++    half::bf16::from_f32(v).to_bits()
++}
++
++/// Edit one widened row; returns it before the final BF16 rounding.
++pub(crate) fn edit_row_f32(row: &[f32], v: &[f32], scale: f32) -> Vec<f32> {
++    let hidden = row.len();
++    let threads = BLOCK_THREADS as usize;
++    let mut lanes = vec![0.0f32; threads];
++    for (tid, lane) in lanes.iter_mut().enumerate() {
++        let mut c = tid;
++        while c < hidden {
++            *lane += v[c] * row[c];
++            c += threads;
++        }
++    }
++    let mut total = 0.0f32;
++    for warp in lanes.chunks(WARP) {
++        let mut t = warp.to_vec();
++        let mut offset = WARP / 2;
++        while offset > 0 {
++            t = (0..WARP).map(|l| t[l] + t[l ^ offset]).collect();
++            offset >>= 1;
++        }
++        total += t[0];
++    }
++    (0..hidden)
++        .map(|c| row[c] - scale * (v[c] * total))
++        .collect()
++}
+diff --git a/crates/spark-model/src/layers/glimmer_ablit/tests.rs b/crates/spark-model/src/layers/glimmer_ablit/tests.rs
+new file mode 100644
+index 0000000..bcc8ca2
+--- /dev/null
++++ b/crates/spark-model/src/layers/glimmer_ablit/tests.rs
+@@ -0,0 +1,430 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++
++use std::collections::BTreeMap;
++
++use serde_json::{Value, json};
++use spark_runtime::gpu::DevicePtr;
++use spark_runtime::gpu::mock::MockGpuBackend;
++
++use super::file::{self, EditFile, MAX_HEADER_BYTES};
++use super::reference::{bf16_to_f32, edit_row_f32, f32_to_bf16};
++use super::{Model, Site, settings};
++
++const HIDDEN: usize = 6656;
++const LAYERS: usize = 52;
++const REAL_HEADER: &str =
++    include_str!("../../../../../test_data/muse_glimmer/ablit/header_meta.json");
++
++/// Deterministic pseudo-random floats in [-1, 1).
++fn noise(seed: u64, n: usize) -> Vec<f32> {
++    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
++    (0..n)
++        .map(|_| {
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            ((x >> 40) as f32 / (1u64 << 23) as f32) - 1.0
++        })
++        .collect()
++}
++
++fn unit(seed: u64, n: usize) -> Vec<f32> {
++    let v = noise(seed, n);
++    let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
++    v.iter().map(|&x| (f64::from(x) / norm) as f32).collect()
++}
++
++fn dot64(a: &[f32], b: &[f32]) -> f64 {
++    a.iter()
++        .zip(b)
++        .map(|(&x, &y)| f64::from(x) * f64::from(y))
++        .sum()
++}
++
++#[test]
++fn off_by_default_and_for_empty_or_zero() {
++    for path in [None, Some(""), Some("  "), Some("0")] {
++        assert_eq!(settings(path, Some("2")).unwrap(), None);
++    }
++}
++
++#[test]
++fn a_path_enables_the_edit_with_scale_one_by_default() {
++    let s = settings(Some("/edits/a.safetensors"), None)
++        .unwrap()
++        .unwrap();
++    assert_eq!(
++        (s.path.to_str(), s.multiplier),
++        (Some("/edits/a.safetensors"), 1.0)
++    );
++    let s = settings(Some("/x"), Some(" 0.5 ")).unwrap().unwrap();
++    assert_eq!(s.multiplier, 0.5);
++    assert_eq!(
++        settings(Some("/x"), Some("")).unwrap().unwrap().multiplier,
++        1.0
++    );
++}
++
++#[test]
++fn a_bad_scale_is_refused() {
++    for raw in ["abc", "NaN", "inf", "-inf"] {
++        let err = settings(Some("/x"), Some(raw)).unwrap_err().to_string();
++        assert!(err.contains("FLUX_GLIMMER_ABLIT_SCALE"), "{raw}: {err}");
++    }
++}
++
++#[test]
++fn hand_computed_two_dimensional_case() {
++    // v = (0.6, 0.8), y = (1, 0): v.y = 0.6, so y' = (1 - 0.36, 0 - 0.48).
++    let (v, y) = ([0.6f32, 0.8], [1.0f32, 0.0]);
++    let out = edit_row_f32(&y, &v, 1.0);
++    assert!(
++        (out[0] - 0.64).abs() < 1e-6 && (out[1] + 0.48).abs() < 1e-6,
++        "{out:?}"
++    );
++    assert!(
++        dot64(&v, &out).abs() < 1e-6,
++        "the edit must remove the v component"
++    );
++    // s = 0.5 removes half of it: y' = (1 - 0.18, -0.24).
++    let half = edit_row_f32(&y, &v, 0.5);
++    assert!(
++        (half[0] - 0.82).abs() < 1e-6 && (half[1] + 0.24).abs() < 1e-6,
++        "{half:?}"
++    );
++}
++
++#[test]
++fn an_axis_aligned_vector_zeroes_one_channel() {
++    let v = [0.0f32, 1.0, 0.0];
++    assert_eq!(edit_row_f32(&[3.0, 4.0, 5.0], &v, 1.0), vec![3.0, 0.0, 5.0]);
++}
++
++#[test]
++fn zero_scale_and_orthogonal_rows_are_unchanged() {
++    let v = unit(1, HIDDEN);
++    let y = noise(2, HIDDEN);
++    assert_eq!(edit_row_f32(&y, &v, 0.0), y);
++    // A row orthogonal to v passes through up to rounding.
++    let mut orth = noise(3, HIDDEN);
++    let d = dot64(&v, &orth);
++    for (o, &vi) in orth.iter_mut().zip(&v) {
++        *o -= (d * f64::from(vi)) as f32;
++    }
++    let out = edit_row_f32(&orth, &v, 1.0);
++    let worst = out
++        .iter()
++        .zip(&orth)
++        .map(|(a, b)| (a - b).abs())
++        .fold(0.0f32, f32::max);
++    assert!(worst < 1e-5, "worst {worst}");
++}
++
++#[test]
++fn the_kernel_order_matches_a_double_precision_edit_and_is_idempotent() {
++    let v = unit(4, HIDDEN);
++    let y = noise(5, HIDDEN);
++    let out = edit_row_f32(&y, &v, 1.0);
++    let d = dot64(&v, &y);
++    for ((&o, &yi), &vi) in out.iter().zip(&y).zip(&v) {
++        let exact = f64::from(yi) - f64::from(vi) * d;
++        assert!((f64::from(o) - exact).abs() < 1e-5, "{o} vs {exact}");
++    }
++    assert!(dot64(&v, &out).abs() < 1e-4);
++    let twice = edit_row_f32(&out, &v, 1.0);
++    let worst = twice
++        .iter()
++        .zip(&out)
++        .map(|(a, b)| (a - b).abs())
++        .fold(0.0f32, f32::max);
++    assert!(
++        worst < 1e-4,
++        "a projection applied twice must not move the row: {worst}"
++    );
++}
++
++#[test]
++fn bf16_rows_round_once_after_the_fp32_edit() {
++    let v = unit(6, HIDDEN);
++    let y: Vec<u16> = noise(7, HIDDEN).iter().map(|&x| f32_to_bf16(x)).collect();
++    let wide: Vec<f32> = y.iter().map(|&b| bf16_to_f32(b)).collect();
++    let exact = edit_row_f32(&wide, &v, 1.0);
++    for (&e, &x) in exact.iter().zip(&wide) {
++        let rounded = bf16_to_f32(f32_to_bf16(e));
++        assert!(
++            (rounded - e).abs() <= e.abs() * 2f32.powi(-8),
++            "{x}: {e} rounded to {rounded}"
++        );
++    }
++}
++
++/// Synthetic safetensors blob over `layers` x `hidden`, with an optional header mutation.
++fn blob(
++    layers: usize,
++    hidden: usize,
++    mutate: impl FnOnce(&mut BTreeMap<String, Value>),
++) -> Vec<u8> {
++    let mut header = BTreeMap::new();
++    let mut data = Vec::<u8>::new();
++    for layer in 0..layers {
++        for site in Site::ALL {
++            let v = unit((layer * 2 + site as usize) as u64 + 10, hidden);
++            let begin = data.len();
++            data.extend(v.iter().flat_map(|x| x.to_le_bytes()));
++            header.insert(
++                file::vector_name(layer, site),
++                json!({"dtype": "F32", "shape": [hidden, 1], "data_offsets": [begin, data.len()]}),
++            );
++            let begin = data.len();
++            data.extend(1.0f32.to_le_bytes());
++            header.insert(
++                file::strength_name(layer, site),
++                json!({"dtype": "F32", "shape": [1], "data_offsets": [begin, data.len()]}),
++            );
++        }
++    }
++    header.insert(
++        "direction".into(),
++        json!({"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}),
++    );
++    mutate(&mut header);
++    let header = serde_json::to_vec(&header).unwrap();
++    let mut out = (header.len() as u64).to_le_bytes().to_vec();
++    out.extend(header);
++    out.extend(data);
++    out
++}
++
++fn refused(bytes: &[u8], hidden: usize, layers: usize) -> String {
++    format!("{:#}", file::parse(bytes, hidden, layers).unwrap_err())
++}
++
++#[test]
++fn a_complete_file_loads_in_site_order() {
++    let parsed = file::parse(&blob(3, 64, |_| {}), 64, 3).unwrap();
++    assert_eq!(
++        (parsed.layers, parsed.hidden, parsed.strengths.len()),
++        (3, 64, 6)
++    );
++    assert_eq!(parsed.strengths, vec![1.0; 6]);
++    assert_eq!(parsed.vectors[..64], unit(10, 64)[..]);
++    assert_eq!(parsed.vectors[64..128], unit(11, 64)[..]);
++}
++
++#[test]
++fn a_missing_tensor_is_refused() {
++    let bytes = blob(3, 64, |h| {
++        h.remove(&file::vector_name(2, Site::Mlp));
++    });
++    assert!(refused(&bytes, 64, 3).contains("V.layers.2.mlp.V"));
++    let bytes = blob(3, 64, |h| {
++        h.remove(&file::strength_name(1, Site::Attn));
++    });
++    assert!(refused(&bytes, 64, 3).contains("V.layers.1.attn.s"));
++}
++
++#[test]
++fn a_wrong_hidden_size_or_layer_count_is_refused() {
++    let bytes = blob(3, 64, |_| {});
++    assert!(refused(&bytes, 128, 3).contains("hidden size 128"));
++    assert!(refused(&bytes, 64, 2).contains("layer 2"));
++    assert!(refused(&bytes, 64, 4).contains("V.layers.3.attn.V"));
++}
++
++#[test]
++fn a_bad_dtype_shape_or_offset_is_refused() {
++    let name = file::vector_name(0, Site::Attn);
++    let bytes = blob(1, 64, |h| {
++        h.insert(
++            name.clone(),
++            json!({"dtype": "BF16", "shape": [64, 1], "data_offsets": [0, 128]}),
++        );
++    });
++    assert!(refused(&bytes, 64, 1).contains("must be F32"));
++    let bytes = blob(1, 64, |h| {
++        h.insert(
++            name.clone(),
++            json!({"dtype": "F32", "shape": [64], "data_offsets": [0, 256]}),
++        );
++    });
++    assert!(refused(&bytes, 64, 1).contains("shape"));
++    let bytes = blob(1, 64, |h| {
++        h.insert(
++            name.clone(),
++            json!({"dtype": "F32", "shape": [64, 1], "data_offsets": [0, 1 << 30]}),
++        );
++    });
++    assert!(refused(&bytes, 64, 1).contains("data_offsets"));
++}
++
++#[test]
++fn a_vector_off_unit_norm_or_non_finite_is_refused() {
++    let mut bytes = blob(1, 64, |_| {});
++    let data_start = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
++    let header: Value = serde_json::from_slice(&bytes[8..data_start]).unwrap();
++    let begin = header[file::vector_name(0, Site::Attn)]["data_offsets"][0]
++        .as_u64()
++        .unwrap() as usize;
++    let at = data_start + begin;
++    let original = bytes[at..at + 4].to_vec();
++    bytes[at..at + 4].copy_from_slice(&1.01f32.to_le_bytes());
++    assert!(refused(&bytes, 64, 1).contains("norm"));
++    bytes[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
++    assert!(refused(&bytes, 64, 1).contains("non-finite"));
++    bytes[at..at + 4].copy_from_slice(&original);
++    assert!(file::parse(&bytes, 64, 1).is_ok());
++}
++
++#[test]
++fn a_truncated_or_oversized_header_is_refused() {
++    assert!(refused(&[1, 2, 3], 64, 1).contains("shorter"));
++    let mut bytes = ((MAX_HEADER_BYTES + 1) as u64).to_le_bytes().to_vec();
++    bytes.extend(vec![b' '; MAX_HEADER_BYTES + 1]);
++    assert!(refused(&bytes, 64, 1).contains("header length"));
++    let good = blob(1, 64, |_| {});
++    assert!(refused(&good[..good.len() - 8], 64, 1).contains("data_offsets"));
++}
++
++/// Real header layout (offsets, shapes, dtypes) with unit data, parsed by the real reader.
++fn real_layout_blob() -> (Vec<u8>, Value) {
++    let fixture: Value = serde_json::from_str(REAL_HEADER).unwrap();
++    let mut header = serde_json::Map::new();
++    for (name, t) in fixture["tensors"].as_object().unwrap() {
++        header.insert(
++            name.clone(),
++            json!({"dtype": t[0], "shape": t[1], "data_offsets": t[2]}),
++        );
++    }
++    let total = fixture["tensors"]
++        .as_object()
++        .unwrap()
++        .values()
++        .map(|t| t[2][1].as_u64().unwrap() as usize)
++        .max()
++        .unwrap();
++    let mut data = vec![0u8; total];
++    for (name, t) in fixture["tensors"].as_object().unwrap() {
++        let begin = t[2][0].as_u64().unwrap() as usize;
++        let value = if name.ends_with(".V") { 1.0f32 } else { 1.0 };
++        // Put the unit mass on channel 0 of every V; strengths are 1.0.
++        data[begin..begin + 4].copy_from_slice(&value.to_le_bytes());
++    }
++    let header = serde_json::to_vec(&header).unwrap();
++    let mut out = (header.len() as u64).to_le_bytes().to_vec();
++    out.extend(header);
++    out.extend(data);
++    (out, fixture)
++}
++
++#[test]
++fn the_real_header_layout_is_104_vectors_and_104_strengths() {
++    let fixture: Value = serde_json::from_str(REAL_HEADER).unwrap();
++    assert_eq!(fixture["file_bytes"], 6_983_184);
++    let tensors = fixture["tensors"].as_object().unwrap();
++    assert_eq!(tensors.len(), 208);
++    for layer in 0..LAYERS {
++        for site in Site::ALL {
++            let v = &tensors[&file::vector_name(layer, site)];
++            assert_eq!((v[0].as_str(), &v[1]), (Some("F32"), &json!([HIDDEN, 1])));
++            let s = &tensors[&file::strength_name(layer, site)];
++            assert_eq!((s[0].as_str(), &s[1]), (Some("F32"), &json!([1])));
++        }
++    }
++}
++
++#[test]
++fn the_real_layout_parses_and_a_real_sized_model_mismatch_is_refused() {
++    let (bytes, _) = real_layout_blob();
++    let parsed = file::parse(&bytes, HIDDEN, LAYERS).unwrap();
++    assert_eq!(parsed.vectors.len(), LAYERS * 2 * HIDDEN);
++    assert!(parsed.strengths.iter().all(|&s| s == 1.0));
++    assert!(refused(&bytes, 2048, LAYERS).contains("hidden size 2048"));
++    assert!(refused(&bytes, HIDDEN, 48).contains("layer 51"));
++}
++
++/// Live check of the published file by HTTP Range reads: the header and two V tensors.
++/// Run with `cargo test -p spark-model glimmer_ablit -- --ignored`.
++#[test]
++#[ignore = "reads the published edit file over the network with curl"]
++fn the_published_file_matches_the_fixture_and_two_vectors_are_unit() {
++    const URL: &str = "https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/20b65fa2a6ff8dd329bb6943aae2a3ea3f84509d/abliteration_edit.safetensors";
++    let range = |from: u64, to: u64| -> Vec<u8> {
++        let out = std::process::Command::new("curl")
++            .args(["-sfL", "-r", &format!("{from}-{to}"), URL])
++            .output()
++            .expect("run curl");
++        assert!(out.status.success(), "curl failed");
++        out.stdout
++    };
++    let n = u64::from_le_bytes(range(0, 7).try_into().unwrap());
++    let header: Value = serde_json::from_slice(&range(8, 7 + n)).unwrap();
++    let fixture: Value = serde_json::from_str(REAL_HEADER).unwrap();
++    assert_eq!(n, fixture["header_bytes"].as_u64().unwrap());
++    for (name, t) in fixture["tensors"].as_object().unwrap() {
++        let live = &header[name];
++        assert_eq!(live["dtype"], t[0], "{name}");
++        assert_eq!(live["shape"], t[1], "{name}");
++        assert_eq!(live["data_offsets"], t[2], "{name}");
++    }
++    for (layer, site) in [(0usize, Site::Attn), (51, Site::Mlp)] {
++        let t = &header[file::vector_name(layer, site)]["data_offsets"];
++        let (b, e) = (t[0].as_u64().unwrap(), t[1].as_u64().unwrap());
++        let raw = range(8 + n + b, 8 + n + e - 1);
++        let v: Vec<f32> = raw
++            .chunks_exact(4)
++            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
++            .collect();
++        assert_eq!(v.len(), HIDDEN);
++        let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
++        assert!(
++            (norm - 1.0).abs() <= file::NORM_TOLERANCE,
++            "layer {layer}: {norm}"
++        );
++    }
++}
++
++fn model(multiplier: f32, strengths: Vec<f32>) -> (Model, MockGpuBackend, EditFile) {
++    let gpu = MockGpuBackend::new();
++    let layers = strengths.len() / 2;
++    let edit = EditFile {
++        hidden: 8,
++        layers,
++        vectors: vec![0.5; layers * 2 * 8],
++        strengths,
++    };
++    let m = Model::upload(&gpu, &edit, multiplier).unwrap();
++    (m, gpu, edit)
++}
++
++#[test]
++fn branches_get_distinct_fixed_pointers_and_the_scaled_strength() {
++    let (m, gpu, _) = model(0.5, vec![1.0, 1.0, 1.0, 2.0]);
++    let a0 = m.branch(0, Site::Attn).unwrap();
++    let m0 = m.branch(0, Site::Mlp).unwrap();
++    let a1 = m.branch(1, Site::Attn).unwrap();
++    let m1 = m.branch(1, Site::Mlp).unwrap();
++    assert_eq!((a0.scale, m1.scale), (0.5, 1.0));
++    assert_eq!(m0.v.0 - a0.v.0, 8 * 4);
++    assert_eq!(a1.v.0 - a0.v.0, 2 * 8 * 4);
++    assert_eq!(
++        m.branch(0, Site::Attn).unwrap().v,
++        a0.v,
++        "pointers are stable across calls"
++    );
++    assert!(
++        m.branch(2, Site::Attn).is_none(),
++        "a layer beyond the file has no edit"
++    );
++    let before = gpu.launch_count();
++    a0.launch(&gpu, DevicePtr(0x4000), 5, 0).unwrap();
++    a0.launch(&gpu, DevicePtr(0x4000), 0, 0).unwrap();
++    assert_eq!(gpu.launch_count(), before + 1, "zero rows launches nothing");
++}
++
++#[test]
++fn a_zero_effective_scale_has_no_branch() {
++    let (m, _, _) = model(0.0, vec![1.0; 4]);
++    assert!(m.branch(0, Site::Attn).is_none() && m.branch(1, Site::Mlp).is_none());
++    let (m, _, _) = model(1.0, vec![1.0, 0.0, 1.0, 1.0]);
++    assert!(m.branch(0, Site::Attn).is_some() && m.branch(0, Site::Mlp).is_none());
++}
+diff --git a/crates/spark-model/src/layers/mod.rs b/crates/spark-model/src/layers/mod.rs
+index 513b772..563b7bc 100644
+--- a/crates/spark-model/src/layers/mod.rs
++++ b/crates/spark-model/src/layers/mod.rs
+@@ -10,6 +10,7 @@ pub mod dflash_head;
+ pub mod early_exit_cd;
+ pub mod ep_dispatch;
+ pub mod fp8_calibration;
++pub(crate) mod glimmer_ablit;
+ pub mod glm53_dflash2_head;
+ pub mod glm53_dflash2_proposer;
+ pub mod glm53_dsa_t1_transaction;
+diff --git a/test_data/muse_glimmer/ablit/header_meta.json b/test_data/muse_glimmer/ablit/header_meta.json
+new file mode 100644
+index 0000000..cd38389
+--- /dev/null
++++ b/test_data/muse_glimmer/ablit/header_meta.json
+@@ -0,0 +1 @@
++{"file_bytes":6983184,"header_bytes":33688,"metadata":{"format":"pt","how":"for each edited layer i and kind in {attn, mlp}: W' = (I - s V V^T) W on o_proj / down_proj","recipe":"rmean28_s1.0"},"other_tensor_count":209,"tensors":{"V.layers.0.attn.V":["F32",[6656,1],[0,26624]],"V.layers.0.attn.s":["F32",[1],[26624,26628]],"V.layers.0.mlp.V":["F32",[6656,1],[26628,53252]],"V.layers.0.mlp.s":["F32",[1],[53252,53256]],"V.layers.1.attn.V":["F32",[6656,1],[53256,79880]],"V.layers.1.attn.s":["F32",[1],[79880,79884]],"V.layers.1.mlp.V":["F32",[6656,1],[79884,106508]],"V.layers.1.mlp.s":["F32",[1],[106508,106512]],"V.layers.10.attn.V":["F32",[6656,1],[106512,133136]],"V.layers.10.attn.s":["F32",[1],[133136,133140]],"V.layers.10.mlp.V":["F32",[6656,1],[133140,159764]],"V.layers.10.mlp.s":["F32",[1],[159764,159768]],"V.layers.11.attn.V":["F32",[6656,1],[159768,186392]],"V.layers.11.attn.s":["F32",[1],[186392,186396]],"V.layers.11.mlp.V":["F32",[6656,1],[186396,213020]],"V.layers.11.mlp.s":["F32",[1],[213020,213024]],"V.layers.12.attn.V":["F32",[6656,1],[213024,239648]],"V.layers.12.attn.s":["F32",[1],[239648,239652]],"V.layers.12.mlp.V":["F32",[6656,1],[239652,266276]],"V.layers.12.mlp.s":["F32",[1],[266276,266280]],"V.layers.13.attn.V":["F32",[6656,1],[266280,292904]],"V.layers.13.attn.s":["F32",[1],[292904,292908]],"V.layers.13.mlp.V":["F32",[6656,1],[292908,319532]],"V.layers.13.mlp.s":["F32",[1],[319532,319536]],"V.layers.14.attn.V":["F32",[6656,1],[319536,346160]],"V.layers.14.attn.s":["F32",[1],[346160,346164]],"V.layers.14.mlp.V":["F32",[6656,1],[346164,372788]],"V.layers.14.mlp.s":["F32",[1],[372788,372792]],"V.layers.15.attn.V":["F32",[6656,1],[372792,399416]],"V.layers.15.attn.s":["F32",[1],[399416,399420]],"V.layers.15.mlp.V":["F32",[6656,1],[399420,426044]],"V.layers.15.mlp.s":["F32",[1],[426044,426048]],"V.layers.16.attn.V":["F32",[6656,1],[426048,452672]],"V.layers.16.attn.s":["F32",[1],[452672,452676]],"V.layers.16.mlp.V":["F32",[6656,1],[452676,479300]],"V.layers.16.mlp.s":["F32",[1],[479300,479304]],"V.layers.17.attn.V":["F32",[6656,1],[479304,505928]],"V.layers.17.attn.s":["F32",[1],[505928,505932]],"V.layers.17.mlp.V":["F32",[6656,1],[505932,532556]],"V.layers.17.mlp.s":["F32",[1],[532556,532560]],"V.layers.18.attn.V":["F32",[6656,1],[532560,559184]],"V.layers.18.attn.s":["F32",[1],[559184,559188]],"V.layers.18.mlp.V":["F32",[6656,1],[559188,585812]],"V.layers.18.mlp.s":["F32",[1],[585812,585816]],"V.layers.19.attn.V":["F32",[6656,1],[585816,612440]],"V.layers.19.attn.s":["F32",[1],[612440,612444]],"V.layers.19.mlp.V":["F32",[6656,1],[612444,639068]],"V.layers.19.mlp.s":["F32",[1],[639068,639072]],"V.layers.2.attn.V":["F32",[6656,1],[639072,665696]],"V.layers.2.attn.s":["F32",[1],[665696,665700]],"V.layers.2.mlp.V":["F32",[6656,1],[665700,692324]],"V.layers.2.mlp.s":["F32",[1],[692324,692328]],"V.layers.20.attn.V":["F32",[6656,1],[692328,718952]],"V.layers.20.attn.s":["F32",[1],[718952,718956]],"V.layers.20.mlp.V":["F32",[6656,1],[718956,745580]],"V.layers.20.mlp.s":["F32",[1],[745580,745584]],"V.layers.21.attn.V":["F32",[6656,1],[745584,772208]],"V.layers.21.attn.s":["F32",[1],[772208,772212]],"V.layers.21.mlp.V":["F32",[6656,1],[772212,798836]],"V.layers.21.mlp.s":["F32",[1],[798836,798840]],"V.layers.22.attn.V":["F32",[6656,1],[798840,825464]],"V.layers.22.attn.s":["F32",[1],[825464,825468]],"V.layers.22.mlp.V":["F32",[6656,1],[825468,852092]],"V.layers.22.mlp.s":["F32",[1],[852092,852096]],"V.layers.23.attn.V":["F32",[6656,1],[852096,878720]],"V.layers.23.attn.s":["F32",[1],[878720,878724]],"V.layers.23.mlp.V":["F32",[6656,1],[878724,905348]],"V.layers.23.mlp.s":["F32",[1],[905348,905352]],"V.layers.24.attn.V":["F32",[6656,1],[905352,931976]],"V.layers.24.attn.s":["F32",[1],[931976,931980]],"V.layers.24.mlp.V":["F32",[6656,1],[931980,958604]],"V.layers.24.mlp.s":["F32",[1],[958604,958608]],"V.layers.25.attn.V":["F32",[6656,1],[958608,985232]],"V.layers.25.attn.s":["F32",[1],[985232,985236]],"V.layers.25.mlp.V":["F32",[6656,1],[985236,1011860]],"V.layers.25.mlp.s":["F32",[1],[1011860,1011864]],"V.layers.26.attn.V":["F32",[6656,1],[1011864,1038488]],"V.layers.26.attn.s":["F32",[1],[1038488,1038492]],"V.layers.26.mlp.V":["F32",[6656,1],[1038492,1065116]],"V.layers.26.mlp.s":["F32",[1],[1065116,1065120]],"V.layers.27.attn.V":["F32",[6656,1],[1065120,1091744]],"V.layers.27.attn.s":["F32",[1],[1091744,1091748]],"V.layers.27.mlp.V":["F32",[6656,1],[1091748,1118372]],"V.layers.27.mlp.s":["F32",[1],[1118372,1118376]],"V.layers.28.attn.V":["F32",[6656,1],[1118376,1145000]],"V.layers.28.attn.s":["F32",[1],[1145000,1145004]],"V.layers.28.mlp.V":["F32",[6656,1],[1145004,1171628]],"V.layers.28.mlp.s":["F32",[1],[1171628,1171632]],"V.layers.29.attn.V":["F32",[6656,1],[1171632,1198256]],"V.layers.29.attn.s":["F32",[1],[1198256,1198260]],"V.layers.29.mlp.V":["F32",[6656,1],[1198260,1224884]],"V.layers.29.mlp.s":["F32",[1],[1224884,1224888]],"V.layers.3.attn.V":["F32",[6656,1],[1224888,1251512]],"V.layers.3.attn.s":["F32",[1],[1251512,1251516]],"V.layers.3.mlp.V":["F32",[6656,1],[1251516,1278140]],"V.layers.3.mlp.s":["F32",[1],[1278140,1278144]],"V.layers.30.attn.V":["F32",[6656,1],[1278144,1304768]],"V.layers.30.attn.s":["F32",[1],[1304768,1304772]],"V.layers.30.mlp.V":["F32",[6656,1],[1304772,1331396]],"V.layers.30.mlp.s":["F32",[1],[1331396,1331400]],"V.layers.31.attn.V":["F32",[6656,1],[1331400,1358024]],"V.layers.31.attn.s":["F32",[1],[1358024,1358028]],"V.layers.31.mlp.V":["F32",[6656,1],[1358028,1384652]],"V.layers.31.mlp.s":["F32",[1],[1384652,1384656]],"V.layers.32.attn.V":["F32",[6656,1],[1384656,1411280]],"V.layers.32.attn.s":["F32",[1],[1411280,1411284]],"V.layers.32.mlp.V":["F32",[6656,1],[1411284,1437908]],"V.layers.32.mlp.s":["F32",[1],[1437908,1437912]],"V.layers.33.attn.V":["F32",[6656,1],[1437912,1464536]],"V.layers.33.attn.s":["F32",[1],[1464536,1464540]],"V.layers.33.mlp.V":["F32",[6656,1],[1464540,1491164]],"V.layers.33.mlp.s":["F32",[1],[1491164,1491168]],"V.layers.34.attn.V":["F32",[6656,1],[1491168,1517792]],"V.layers.34.attn.s":["F32",[1],[1517792,1517796]],"V.layers.34.mlp.V":["F32",[6656,1],[1517796,1544420]],"V.layers.34.mlp.s":["F32",[1],[1544420,1544424]],"V.layers.35.attn.V":["F32",[6656,1],[1544424,1571048]],"V.layers.35.attn.s":["F32",[1],[1571048,1571052]],"V.layers.35.mlp.V":["F32",[6656,1],[1571052,1597676]],"V.layers.35.mlp.s":["F32",[1],[1597676,1597680]],"V.layers.36.attn.V":["F32",[6656,1],[1597680,1624304]],"V.layers.36.attn.s":["F32",[1],[1624304,1624308]],"V.layers.36.mlp.V":["F32",[6656,1],[1624308,1650932]],"V.layers.36.mlp.s":["F32",[1],[1650932,1650936]],"V.layers.37.attn.V":["F32",[6656,1],[1650936,1677560]],"V.layers.37.attn.s":["F32",[1],[1677560,1677564]],"V.layers.37.mlp.V":["F32",[6656,1],[1677564,1704188]],"V.layers.37.mlp.s":["F32",[1],[1704188,1704192]],"V.layers.38.attn.V":["F32",[6656,1],[1704192,1730816]],"V.layers.38.attn.s":["F32",[1],[1730816,1730820]],"V.layers.38.mlp.V":["F32",[6656,1],[1730820,1757444]],"V.layers.38.mlp.s":["F32",[1],[1757444,1757448]],"V.layers.39.attn.V":["F32",[6656,1],[1757448,1784072]],"V.layers.39.attn.s":["F32",[1],[1784072,1784076]],"V.layers.39.mlp.V":["F32",[6656,1],[1784076,1810700]],"V.layers.39.mlp.s":["F32",[1],[1810700,1810704]],"V.layers.4.attn.V":["F32",[6656,1],[1810704,1837328]],"V.layers.4.attn.s":["F32",[1],[1837328,1837332]],"V.layers.4.mlp.V":["F32",[6656,1],[1837332,1863956]],"V.layers.4.mlp.s":["F32",[1],[1863956,1863960]],"V.layers.40.attn.V":["F32",[6656,1],[1863960,1890584]],"V.layers.40.attn.s":["F32",[1],[1890584,1890588]],"V.layers.40.mlp.V":["F32",[6656,1],[1890588,1917212]],"V.layers.40.mlp.s":["F32",[1],[1917212,1917216]],"V.layers.41.attn.V":["F32",[6656,1],[1917216,1943840]],"V.layers.41.attn.s":["F32",[1],[1943840,1943844]],"V.layers.41.mlp.V":["F32",[6656,1],[1943844,1970468]],"V.layers.41.mlp.s":["F32",[1],[1970468,1970472]],"V.layers.42.attn.V":["F32",[6656,1],[1970472,1997096]],"V.layers.42.attn.s":["F32",[1],[1997096,1997100]],"V.layers.42.mlp.V":["F32",[6656,1],[1997100,2023724]],"V.layers.42.mlp.s":["F32",[1],[2023724,2023728]],"V.layers.43.attn.V":["F32",[6656,1],[2023728,2050352]],"V.layers.43.attn.s":["F32",[1],[2050352,2050356]],"V.layers.43.mlp.V":["F32",[6656,1],[2050356,2076980]],"V.layers.43.mlp.s":["F32",[1],[2076980,2076984]],"V.layers.44.attn.V":["F32",[6656,1],[2076984,2103608]],"V.layers.44.attn.s":["F32",[1],[2103608,2103612]],"V.layers.44.mlp.V":["F32",[6656,1],[2103612,2130236]],"V.layers.44.mlp.s":["F32",[1],[2130236,2130240]],"V.layers.45.attn.V":["F32",[6656,1],[2130240,2156864]],"V.layers.45.attn.s":["F32",[1],[2156864,2156868]],"V.layers.45.mlp.V":["F32",[6656,1],[2156868,2183492]],"V.layers.45.mlp.s":["F32",[1],[2183492,2183496]],"V.layers.46.attn.V":["F32",[6656,1],[2183496,2210120]],"V.layers.46.attn.s":["F32",[1],[2210120,2210124]],"V.layers.46.mlp.V":["F32",[6656,1],[2210124,2236748]],"V.layers.46.mlp.s":["F32",[1],[2236748,2236752]],"V.layers.47.attn.V":["F32",[6656,1],[2236752,2263376]],"V.layers.47.attn.s":["F32",[1],[2263376,2263380]],"V.layers.47.mlp.V":["F32",[6656,1],[2263380,2290004]],"V.layers.47.mlp.s":["F32",[1],[2290004,2290008]],"V.layers.48.attn.V":["F32",[6656,1],[2290008,2316632]],"V.layers.48.attn.s":["F32",[1],[2316632,2316636]],"V.layers.48.mlp.V":["F32",[6656,1],[2316636,2343260]],"V.layers.48.mlp.s":["F32",[1],[2343260,2343264]],"V.layers.49.attn.V":["F32",[6656,1],[2343264,2369888]],"V.layers.49.attn.s":["F32",[1],[2369888,2369892]],"V.layers.49.mlp.V":["F32",[6656,1],[2369892,2396516]],"V.layers.49.mlp.s":["F32",[1],[2396516,2396520]],"V.layers.5.attn.V":["F32",[6656,1],[2396520,2423144]],"V.layers.5.attn.s":["F32",[1],[2423144,2423148]],"V.layers.5.mlp.V":["F32",[6656,1],[2423148,2449772]],"V.layers.5.mlp.s":["F32",[1],[2449772,2449776]],"V.layers.50.attn.V":["F32",[6656,1],[2449776,2476400]],"V.layers.50.attn.s":["F32",[1],[2476400,2476404]],"V.layers.50.mlp.V":["F32",[6656,1],[2476404,2503028]],"V.layers.50.mlp.s":["F32",[1],[2503028,2503032]],"V.layers.51.attn.V":["F32",[6656,1],[2503032,2529656]],"V.layers.51.attn.s":["F32",[1],[2529656,2529660]],"V.layers.51.mlp.V":["F32",[6656,1],[2529660,2556284]],"V.layers.51.mlp.s":["F32",[1],[2556284,2556288]],"V.layers.6.attn.V":["F32",[6656,1],[2556288,2582912]],"V.layers.6.attn.s":["F32",[1],[2582912,2582916]],"V.layers.6.mlp.V":["F32",[6656,1],[2582916,2609540]],"V.layers.6.mlp.s":["F32",[1],[2609540,2609544]],"V.layers.7.attn.V":["F32",[6656,1],[2609544,2636168]],"V.layers.7.attn.s":["F32",[1],[2636168,2636172]],"V.layers.7.mlp.V":["F32",[6656,1],[2636172,2662796]],"V.layers.7.mlp.s":["F32",[1],[2662796,2662800]],"V.layers.8.attn.V":["F32",[6656,1],[2662800,2689424]],"V.layers.8.attn.s":["F32",[1],[2689424,2689428]],"V.layers.8.mlp.V":["F32",[6656,1],[2689428,2716052]],"V.layers.8.mlp.s":["F32",[1],[2716052,2716056]],"V.layers.9.attn.V":["F32",[6656,1],[2716056,2742680]],"V.layers.9.attn.s":["F32",[1],[2742680,2742684]],"V.layers.9.mlp.V":["F32",[6656,1],[2742684,2769308]],"V.layers.9.mlp.s":["F32",[1],[2769308,2769312]]}}
+\ No newline at end of file
+-- 
+2.56.1
+

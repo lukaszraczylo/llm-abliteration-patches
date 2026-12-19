@@ -39,6 +39,7 @@ it alone.
 | Qwen4-35B-A3B (FP8) | NVIDIA A100 80GB PCIe | vLLM `qwen4` image (plugin) | `TFQ27AK1`, rank 8 | In service | [`patches/qwen4-35b-a3b/a100-80gb/vllm`](patches/qwen4-35b-a3b/a100-80gb/vllm/README.md) |
 | GLM-5.3-Flash (W4A16) | 2 × NVIDIA H200 NVL | vLLM `v0.34.0` (plugin) | `TFQ27AK1`, rank 4 | In service | [`patches/glm-5.3-flash/h200-nvl/vllm`](patches/glm-5.3-flash/h200-nvl/vllm/README.md) |
 | Inkling 2 Mini (NVFP4) | NVIDIA GB10 | TensorFold `46c6ee22` + Inkling 2 port (Zig) | `TFINK2A1`, rank 1-8 | In service | [`patches/inkling-2-mini/gb10/tensorfold`](patches/inkling-2-mini/gb10/tensorfold/README.md) |
+| Muse Glimmer 1.5 30B (NVFP4) | NVIDIA GB10 | Flux Engine `f2d1eb43` + Muse Glimmer port series (Rust) | `abliteration_edit.safetensors`, rank 1 per site | Tested, not in service | [`patches/muse-glimmer-1.5-30b/gb10/flux-engine`](patches/muse-glimmer-1.5-30b/gb10/flux-engine) |
 | DeepSeek-V4.1-Flash-1214 (EXL3 2.9bpw) | 2 × NVIDIA H200 NVL (d1) | TensorFold Python fork `af26d42b` + v3 pack patch | `TFABL001`, rank 2 | In service | [`patches/deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python`](patches/deepseek-v4.1-flash-1214/h200-nvl/tensorfold-python/README.md) |
 | DeepSeek-V4.1-Flash-1214 (EXL3 v3 2.9bpw) | 2 × NVIDIA GB10 (home cluster) | TensorFold Zig `eee2a6df` (prebuilt image) | `TFABL001`, rank 2 | In service | [`patches/deepseek-v4.1-flash-1214/gb10/tensorfold-zig`](patches/deepseek-v4.1-flash-1214/gb10/tensorfold-zig/README.md) |
 | DeepSeek-V4.1-Flash-1017 (EXL3 3.5bpw) | 2 × NVIDIA H200 NVL | TensorFold Python fork `af26d42b` | `TFABL001`, rank 2 | Replaced by 1214 on 2026-12-15 | [`patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python`](patches/deepseek-v4.1-flash-1017/h200-nvl/tensorfold-python/README.md) |
@@ -50,13 +51,14 @@ deployment is kept in its manifests at 0 replicas.
 Notes:
 
 - The Inkling 2 Mini patches need the Inkling 2 port series of TensorFold. This repository does not include that series.
+- The Muse Glimmer patch needs the Muse Glimmer port series of Flux Engine. Patches `0001` to `0003` apply to upstream, and `0004` needs the port. This repository does not include that series.
 - One edit file format can serve more than one engine. A `TFQ27A01` file works in TensorFold and in the vLLM plugin. A `TFABL001` file works in the TensorFold Python engine, the TensorFold Zig engine and vLLM.
 - The GB10 DeepSeek engine code is in a prebuilt image, so its directory holds the edit file and the settings, and no patch.
 - The 1214 edit file is not the 1017 edit file. Both have the `TFABL001` shape, but the 1214 basis is fitted on the 1214 weights. Do not swap them.
 
 ## Edit files
 
-Each patch directory holds the deployed edit file. Each engine README gives the binary
+Each patch directory holds the deployed edit file. The Muse Glimmer edit file is 6.98 MB, because it holds 104 vectors of 6656 values. Each engine README gives the binary
 format, the size checks and the shape that the loader expects. All loaders
 reject a file with a wrong size, magic or shape, a value that is not finite,
 a negative scale, or a basis that is not orthonormal.
@@ -68,6 +70,7 @@ a negative scale, or a basis that is not orthonormal.
 | `TFQ4AB02` | Any model of the vLLM plugin | magic, `hidden`, `layers` | `Q [layers, 2, hidden]`, scales `[layers, 2]` in `[0, 1]` |
 | `TFINK2A1` | Inkling 2 Mini | magic, `hidden`, `layers`, `rank` | `Q [hidden, rank]`, scales `[layers]` |
 | `TFABL001` | DeepSeek-V4.1-Flash (1017 and 1214) | magic, `hidden`, `rank` | `Q [5120, 2]`, scales `[40, 2]` |
+| `abliteration_edit.safetensors` | Muse Glimmer 1.5 30B | `safetensors` header | `V.layers.<i>.<attn\|mlp>.V [6656, 1]` and `.s [1]` for 52 layers |
 
 ## Licence
 

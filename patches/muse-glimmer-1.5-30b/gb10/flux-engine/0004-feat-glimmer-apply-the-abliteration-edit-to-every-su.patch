@@ -1,0 +1,294 @@
+From 27ee3a9f3dd9c5d51cee35a5eb31b152761f0194 Mon Sep 17 00:00:00 2001
+From: Lukasz Raczylo <lukasz@raczylo.com>
+Date: Sat, 19 Dec 2026 00:45:47 +0000
+Subject: [PATCH 4/4] feat(glimmer): apply the abliteration edit to every
+ sublayer output
+
+Run the rank-1 edit on the attention and MLP outputs inside
+finish_attn_output and finish_ffn_output, before the post-sublayer norms,
+so every forward path from the sandwich audit edits: decode, prefill,
+verify, multi-sequence and graph capture. The loader installs the per-layer
+branches. The call in single-token decode no longer depends on the norm
+weight being present.
+---
+ .../src/layers/qwen3_attention/helpers.rs     | 10 +++
+ .../src/layers/qwen3_attention/init.rs        |  2 +
+ .../src/layers/qwen3_attention/loop_clone.rs  |  2 +
+ .../src/layers/qwen3_attention/sandwich.rs    | 11 ++-
+ .../trait_impl/decode_inner.rs                | 40 +++++------
+ .../src/layers/qwen3_attention/types.rs       |  3 +
+ .../src/weight_loader/muse_glimmer/layers.rs  |  6 ++
+ .../muse_glimmer_ablit_contract_static.rs     | 68 +++++++++++++++++++
+ 8 files changed, 118 insertions(+), 24 deletions(-)
+ create mode 100644 crates/spark-model/tests/muse_glimmer_ablit_contract_static.rs
+
+diff --git a/crates/spark-model/src/layers/qwen3_attention/helpers.rs b/crates/spark-model/src/layers/qwen3_attention/helpers.rs
+index e9a807a..0865b44 100644
+--- a/crates/spark-model/src/layers/qwen3_attention/helpers.rs
++++ b/crates/spark-model/src/layers/qwen3_attention/helpers.rs
+@@ -125,6 +125,16 @@ impl Qwen3AttentionLayer {
+         self.post_ffn_out_norm = Some(post_ffn_out);
+     }
+ 
++    /// Install the abliteration edits of the attention and MLP outputs.
++    pub(crate) fn set_glimmer_ablit(
++        &mut self,
++        attn: Option<crate::layers::glimmer_ablit::Branch>,
++        mlp: Option<crate::layers::glimmer_ablit::Branch>,
++    ) {
++        self.ablit_attn = attn;
++        self.ablit_mlp = mlp;
++    }
++
+     /// Override the epsilon of the post-sublayer norms (Muse Glimmer: 1e-8).
+     pub fn set_post_norm_eps(&mut self, eps: f32) {
+         self.post_norm_eps = Some(eps);
+diff --git a/crates/spark-model/src/layers/qwen3_attention/init.rs b/crates/spark-model/src/layers/qwen3_attention/init.rs
+index a412eb9..c68758c 100644
+--- a/crates/spark-model/src/layers/qwen3_attention/init.rs
++++ b/crates/spark-model/src/layers/qwen3_attention/init.rs
+@@ -148,6 +148,8 @@ impl Qwen3AttentionLayer {
+             post_attn_out_norm: None,
+             post_ffn_out_norm: None,
+             post_norm_eps: None,
++            ablit_attn: None,
++            ablit_mlp: None,
+             layer_scalar: None,
+             moe_ffn: None,
+             pre_moe_norm: None,
+diff --git a/crates/spark-model/src/layers/qwen3_attention/loop_clone.rs b/crates/spark-model/src/layers/qwen3_attention/loop_clone.rs
+index c9df8be..b4f4ebf 100644
+--- a/crates/spark-model/src/layers/qwen3_attention/loop_clone.rs
++++ b/crates/spark-model/src/layers/qwen3_attention/loop_clone.rs
+@@ -81,6 +81,8 @@ impl Qwen3AttentionLayer {
+             v_norm_weight: self.v_norm_weight,
+             post_attn_out_norm: self.post_attn_out_norm,
+             post_norm_eps: self.post_norm_eps,
++            ablit_attn: self.ablit_attn,
++            ablit_mlp: self.ablit_mlp,
+             post_ffn_out_norm: self.post_ffn_out_norm,
+             layer_scalar: self.layer_scalar,
+             moe_ffn,
+diff --git a/crates/spark-model/src/layers/qwen3_attention/sandwich.rs b/crates/spark-model/src/layers/qwen3_attention/sandwich.rs
+index 594c3e4..516c039 100644
+--- a/crates/spark-model/src/layers/qwen3_attention/sandwich.rs
++++ b/crates/spark-model/src/layers/qwen3_attention/sandwich.rs
+@@ -3,6 +3,7 @@
+ //! Post-sublayer norms of sandwich layers (Gemma-4, Muse Glimmer): the
+ //! attention and FFN outputs are normalised before the residual add. Every
+ //! forward path calls these two helpers right after `o_proj` / `down_proj`.
++//! Muse Glimmer's abliteration edit runs first, on the raw sublayer output.
+ 
+ use anyhow::Result;
+ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+@@ -12,7 +13,7 @@ use crate::layers::ops;
+ use crate::weight_map::DenseWeight;
+ 
+ impl Qwen3AttentionLayer {
+-    /// Normalise `rows` attention outputs in place. No-op without a post-attention norm.
++    /// Apply the abliteration edit, then the post-attention norm, to `rows` attention outputs in place.
+     pub(crate) fn finish_attn_output(
+         &self,
+         gpu: &dyn GpuBackend,
+@@ -22,6 +23,9 @@ impl Qwen3AttentionLayer {
+         eps: f32,
+         stream: u64,
+     ) -> Result<()> {
++        if let Some(edit) = self.ablit_attn {
++            edit.launch(gpu, y, rows, stream)?;
++        }
+         self.post_sublayer_norm(
+             gpu,
+             self.post_attn_out_norm.as_ref(),
+@@ -33,7 +37,7 @@ impl Qwen3AttentionLayer {
+         )
+     }
+ 
+-    /// Normalise `rows` FFN outputs in place. No-op without a post-FFN norm.
++    /// Apply the abliteration edit, then the post-FFN norm, to `rows` FFN outputs in place.
+     pub(crate) fn finish_ffn_output(
+         &self,
+         gpu: &dyn GpuBackend,
+@@ -43,6 +47,9 @@ impl Qwen3AttentionLayer {
+         eps: f32,
+         stream: u64,
+     ) -> Result<()> {
++        if let Some(edit) = self.ablit_mlp {
++            edit.launch(gpu, y, rows, stream)?;
++        }
+         self.post_sublayer_norm(
+             gpu,
+             self.post_ffn_out_norm.as_ref(),
+diff --git a/crates/spark-model/src/layers/qwen3_attention/trait_impl/decode_inner.rs b/crates/spark-model/src/layers/qwen3_attention/trait_impl/decode_inner.rs
+index 504531c..d624491 100644
+--- a/crates/spark-model/src/layers/qwen3_attention/trait_impl/decode_inner.rs
++++ b/crates/spark-model/src/layers/qwen3_attention/trait_impl/decode_inner.rs
+@@ -1330,17 +1330,15 @@ impl Qwen3AttentionLayer {
+ 
+         // Gemma-4: post-attention norm (applied unscaled to attn output before
+         // residual add; `layer_scalar` is applied to `hidden` at layer end).
+-        if self.post_attn_out_norm.is_some() {
+-            self.finish_attn_output(ctx.gpu, attn_out, 1, h as u32, eps, stream)?;
+-            if gemma4_diag {
+-                diag_norm(
+-                    ctx.gpu,
+-                    attn_out,
+-                    h,
+-                    stream,
+-                    &format!("L{:02} post_attn_normed", self.attn_layer_idx),
+-                );
+-            }
++        self.finish_attn_output(ctx.gpu, attn_out, 1, h as u32, eps, stream)?;
++        if gemma4_diag && self.post_attn_out_norm.is_some() {
++            diag_norm(
++                ctx.gpu,
++                attn_out,
++                h,
++                stream,
++                &format!("L{:02} post_attn_normed", self.attn_layer_idx),
++            );
+         }
+ 
+         // Standalone attention (Nemotron-H): no post-attn FFN
+@@ -1487,17 +1485,15 @@ impl Qwen3AttentionLayer {
+                     &format!("L{:02} dense_out", self.attn_layer_idx),
+                 );
+             }
+-            if self.post_ffn_out_norm.is_some() {
+-                self.finish_ffn_output(ctx.gpu, dense_out, 1, h as u32, eps, stream)?;
+-                if gemma4_diag {
+-                    diag_norm(
+-                        ctx.gpu,
+-                        dense_out,
+-                        h,
+-                        stream,
+-                        &format!("L{:02} post_ffn_normed", self.attn_layer_idx),
+-                    );
+-                }
++            self.finish_ffn_output(ctx.gpu, dense_out, 1, h as u32, eps, stream)?;
++            if gemma4_diag && self.post_ffn_out_norm.is_some() {
++                diag_norm(
++                    ctx.gpu,
++                    dense_out,
++                    h,
++                    stream,
++                    &format!("L{:02} post_ffn_normed", self.attn_layer_idx),
++                );
+             }
+             if let Some(t0) = profile_t0 {
+                 ctx.gpu.synchronize(stream)?;
+diff --git a/crates/spark-model/src/layers/qwen3_attention/types.rs b/crates/spark-model/src/layers/qwen3_attention/types.rs
+index 01a031a..1fa7f33 100644
+--- a/crates/spark-model/src/layers/qwen3_attention/types.rs
++++ b/crates/spark-model/src/layers/qwen3_attention/types.rs
+@@ -109,6 +109,9 @@ pub struct Qwen3AttentionLayer {
+     pub(crate) post_ffn_out_norm: Option<DenseWeight>,
+     /// Epsilon of the two post-sublayer norms when it differs from `rms_norm_eps`.
+     pub(crate) post_norm_eps: Option<f32>,
++    /// Runtime abliteration edits of the attention and MLP outputs (Muse Glimmer).
++    pub(crate) ablit_attn: Option<crate::layers::glimmer_ablit::Branch>,
++    pub(crate) ablit_mlp: Option<crate::layers::glimmer_ablit::Branch>,
+     /// Per-layer scalar (Gemma-4): hidden_states *= layer_scalar at end of forward.
+     pub(crate) layer_scalar: Option<f32>,
+     /// Secondary FFN (Gemma-4 26B MoE): runs in parallel with primary FFN (dense).
+diff --git a/crates/spark-model/src/weight_loader/muse_glimmer/layers.rs b/crates/spark-model/src/weight_loader/muse_glimmer/layers.rs
+index ceae90d..23e0559 100644
+--- a/crates/spark-model/src/weight_loader/muse_glimmer/layers.rs
++++ b/crates/spark-model/src/weight_loader/muse_glimmer/layers.rs
+@@ -172,6 +172,8 @@ pub(super) fn load_layers(
+     let qk_norm_zero: DenseWeight = zero_norm_weight(gpu, hd)?;
+     let attn_scale = glimmer.attn_scale(hd);
+ 
++    let ablit = crate::layers::glimmer_ablit::load_from_env(gpu, h, config.num_hidden_layers)?;
++
+     let mut layers: Vec<Box<dyn TransformerLayer>> = Vec::with_capacity(config.num_hidden_layers);
+     for i in 0..config.num_hidden_layers {
+         let lp = config.layer_prefix(i);
+@@ -226,6 +228,10 @@ pub(super) fn load_layers(
+         )?;
+         layer.set_post_sublayer_norms(post_attn_norm, post_ffn_norm);
+         layer.set_post_norm_eps(glimmer.post_norm_eps);
++        if let Some(ablit) = ablit.as_ref() {
++            use crate::layers::glimmer_ablit::Site;
++            layer.set_glimmer_ablit(ablit.branch(i, Site::Attn), ablit.branch(i, Site::Mlp));
++        }
+         layer.set_attn_scale_override(attn_scale);
+         let (theta, window) = layer_schedule(glimmer, i, config.sliding_window);
+         layer.set_rope_overrides(theta, hd as u32);
+diff --git a/crates/spark-model/tests/muse_glimmer_ablit_contract_static.rs b/crates/spark-model/tests/muse_glimmer_ablit_contract_static.rs
+new file mode 100644
+index 0000000..4a6698b
+--- /dev/null
++++ b/crates/spark-model/tests/muse_glimmer_ablit_contract_static.rs
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! The abliteration edit is wired once per layer and applied in the shared
++//! sublayer-output helpers, so every forward path that the sandwich contract
++//! covers (decode, prefill, verify, multi-sequence, graph capture) edits too.
++
++const SANDWICH: &str = include_str!("../src/layers/qwen3_attention/sandwich.rs");
++const LOADER: &str = include_str!("../src/weight_loader/muse_glimmer/layers.rs");
++const MODULE: &str = include_str!("../src/layers/glimmer_ablit/mod.rs");
++const KERNEL: &str = include_str!("../../../kernels/gb10/muse-glimmer-30b/nvfp4/glimmer_ablit.cu");
++const RECIPE: &str = include_str!("../../../recipes/flux-muse-glimmer-30b.env");
++const RECIPE_MIRROR: &str = include_str!("../../../repro-kit/recipes/flux-muse-glimmer-30b.env");
++
++#[test]
++fn the_edit_runs_before_the_post_norm_in_both_helpers() {
++    for (helper, edit, norm) in [
++        (
++            "fn finish_attn_output(",
++            "self.ablit_attn",
++            "self.post_attn_out_norm",
++        ),
++        (
++            "fn finish_ffn_output(",
++            "self.ablit_mlp",
++            "self.post_ffn_out_norm",
++        ),
++    ] {
++        let body = SANDWICH.split_once(helper).expect(helper).1;
++        let body = body.split_once("\n    }\n").expect("end of helper").0;
++        let (e, n) = (body.find(edit).expect(edit), body.find(norm).expect(norm));
++        assert!(e < n, "{helper} must edit before it normalises");
++    }
++}
++
++#[test]
++fn the_loader_reads_the_environment_once_and_installs_per_layer_edits() {
++    assert_eq!(LOADER.matches("glimmer_ablit::load_from_env(").count(), 1);
++    assert!(LOADER.contains(
++        "layer.set_glimmer_ablit(ablit.branch(i, Site::Attn), ablit.branch(i, Site::Mlp))"
++    ));
++}
++
++#[test]
++fn the_host_binds_the_kernel_the_source_defines() {
++    assert!(MODULE.contains("const KERNEL_MODULE: &str = \"glimmer_ablit\""));
++    assert!(MODULE.contains("pub(crate) const KERNEL_NAME: &str = \"glimmer_ablit_rows_bf16\""));
++    assert!(KERNEL.contains(
++        "extern \"C\" __global__ void __launch_bounds__(ABLIT_THREADS) glimmer_ablit_rows_bf16("
++    ));
++    assert!(KERNEL.contains("#define ABLIT_THREADS 256u"));
++    assert!(MODULE.contains("pub(crate) const BLOCK_THREADS: u32 = 256;"));
++}
++
++#[test]
++fn the_edit_is_off_by_default_and_documented() {
++    assert!(MODULE.contains("pub(crate) const ENV_PATH: &str = \"FLUX_GLIMMER_ABLIT\""));
++    assert!(MODULE.contains("pub(crate) const ENV_SCALE: &str = \"FLUX_GLIMMER_ABLIT_SCALE\""));
++    assert!(MODULE.contains("path.is_empty() || path == \"0\""));
++    assert!(RECIPE.contains("FLUX_GLIMMER_ABLIT=<path>"));
++    assert!(RECIPE.contains("FLUX_GLIMMER_ABLIT_SCALE=<x>"));
++    assert!(
++        RECIPE
++            .lines()
++            .filter(|l| !l.starts_with('#'))
++            .all(|l| l.trim().is_empty())
++    );
++    assert_eq!(RECIPE, RECIPE_MIRROR);
++}
+-- 
+2.56.1
+

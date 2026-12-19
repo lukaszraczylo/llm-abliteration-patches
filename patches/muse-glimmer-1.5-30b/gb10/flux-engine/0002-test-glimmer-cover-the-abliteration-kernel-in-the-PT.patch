@@ -1,0 +1,196 @@
+From c10803663819b18a2e88127f50b3740eee5606ed Mon Sep 17 00:00:00 2001
+From: Lukasz Raczylo <lukasz@raczylo.com>
+Date: Sat, 19 Dec 2026 00:39:09 +0000
+Subject: [PATCH 2/4] test(glimmer): cover the abliteration kernel in the PTX
+ verifier
+
+Require zero spills and the glimmer_ablit_rows_bf16 entry point. The
+check needs nvcc and has not run here.
+---
+ repro-kit/formal/verify_ptx_isa_contracts.py | 96 ++++++++++++++++----
+ 1 file changed, 76 insertions(+), 20 deletions(-)
+
+diff --git a/repro-kit/formal/verify_ptx_isa_contracts.py b/repro-kit/formal/verify_ptx_isa_contracts.py
+index 9adb2e6..9f16061 100755
+--- a/repro-kit/formal/verify_ptx_isa_contracts.py
++++ b/repro-kit/formal/verify_ptx_isa_contracts.py
+@@ -27,20 +27,21 @@ directly over the emitted `sm_121a` PTX and SASS assembly metadata:
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import asdict, dataclass
+-from pathlib import Path
+ import re
+ import shutil
+ import subprocess
+ import sys
+ import tempfile
+-
++from dataclasses import asdict, dataclass
++from pathlib import Path
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ _NVCC_ON_PATH = shutil.which("nvcc")
+ NVCC = Path(_NVCC_ON_PATH) if _NVCC_ON_PATH else Path("/usr/local/cuda/bin/nvcc")
+ _CUOBJDUMP_ON_PATH = shutil.which("cuobjdump")
+-CUOBJDUMP = Path(_CUOBJDUMP_ON_PATH) if _CUOBJDUMP_ON_PATH else (NVCC.parent / "cuobjdump")
++CUOBJDUMP = (
++    Path(_CUOBJDUMP_ON_PATH) if _CUOBJDUMP_ON_PATH else (NVCC.parent / "cuobjdump")
++)
+ 
+ # (relative kernel path, require_blockscaled_fp8_mma, forbid_plain_fp8_mma,
+ #  require_zero_spills, require_l2_discard, required_ptx_entries)
+@@ -122,11 +123,33 @@ CRITICAL_KERNELS: tuple[tuple[str, bool, bool, bool, bool, tuple[str, ...]], ...
+             "qwen4_attn_prep_fused_fp8_q_only",
+         ),
+     ),
+-    ("kernels/gb10/qwen3.8-flash-next/nvfp4/qwen4_moe_compact_t_plan_k32_v8.cu", False, False, True, False, ()),
++    (
++        "kernels/gb10/qwen3.8-flash-next/nvfp4/qwen4_moe_compact_t_plan_k32_v8.cu",
++        False,
++        False,
++        True,
++        False,
++        (),
++    ),
+     ("kernels/gb10/common/quantize_bf16_to_nvfp4.cu", False, False, True, False, ()),
++    (
++        "kernels/gb10/muse-glimmer-30b/nvfp4/glimmer_ablit.cu",
++        False,
++        False,
++        True,
++        False,
++        ("glimmer_ablit_rows_bf16",),
++    ),
+     ("kernels/gb10/common/paged_decode_attn_fp8.cu", False, False, True, False, ()),
+     ("kernels/gb10/common/paged_decode_attn_nvfp4.cu", False, False, True, False, ()),
+-    ("kernels/gb10/common/paged_decode_attn_kgamma_nvfp4.cu", False, False, True, False, ()),
++    (
++        "kernels/gb10/common/paged_decode_attn_kgamma_nvfp4.cu",
++        False,
++        False,
++        True,
++        False,
++        (),
++    ),
+     (
+         "kernels/gb10/common/paged_decode_attn_bitfp4_sm120.cu",
+         False,
+@@ -157,7 +180,14 @@ CRITICAL_KERNELS: tuple[tuple[str, bool, bool, bool, bool, tuple[str, ...]], ...
+         ),
+     ),
+     ("kernels/gb10/common/paged_decode_attn_turbo4.cu", False, False, True, False, ()),
+-    ("kernels/gb10/common/paged_decode_attn_fp8k_turbo4v.cu", False, False, True, False, ()),
++    (
++        "kernels/gb10/common/paged_decode_attn_fp8k_turbo4v.cu",
++        False,
++        False,
++        True,
++        False,
++        (),
++    ),
+     (
+         "kernels/gb10/common/qwen4_hyper.cu",
+         False,
+@@ -437,9 +467,13 @@ def verify_all_ptx_isa() -> list[KernelIsaProof]:
+                 "-o",
+                 str(ptx_out),
+             ]
+-            proc_ptx = subprocess.run(ptx_cmd, capture_output=True, text=True, check=False)
++            proc_ptx = subprocess.run(
++                ptx_cmd, capture_output=True, text=True, check=False
++            )
+             if proc_ptx.returncode != 0:
+-                raise AssertionError(f"PTX compile failed for {rel}:\n{proc_ptx.stderr}")
++                raise AssertionError(
++                    f"PTX compile failed for {rel}:\n{proc_ptx.stderr}"
++                )
+             ptx_text = ptx_out.read_text()
+ 
+             plain_hits = len(PLAIN_FP8_MMA_RE.findall(ptx_text))
+@@ -447,14 +481,24 @@ def verify_all_ptx_isa() -> list[KernelIsaProof]:
+             l2_discard_ptx_hits = len(DISCARD_L2_PTX_RE.findall(ptx_text))
+ 
+             if forbid_plain_mma and plain_hits != 0:
+-                raise AssertionError(f"{rel}: found {plain_hits} forbidden half-rate plain FP8 MMA instructions in PTX!")
++                raise AssertionError(
++                    f"{rel}: found {plain_hits} forbidden half-rate plain FP8 MMA instructions in PTX!"
++                )
+             if req_bs_mma and bs_hits == 0:
+-                raise AssertionError(f"{rel}: expected >0 block-scaled kind::mxf8f6f4 FP8 MMA instructions in PTX, found 0!")
++                raise AssertionError(
++                    f"{rel}: expected >0 block-scaled kind::mxf8f6f4 FP8 MMA instructions in PTX, found 0!"
++                )
+             if req_l2_discard and l2_discard_ptx_hits == 0:
+-                raise AssertionError(f"{rel}: expected >0 discard.global.L2 instructions in PTX, found 0!")
++                raise AssertionError(
++                    f"{rel}: expected >0 discard.global.L2 instructions in PTX, found 0!"
++                )
+             for entry_name in req_entries:
+-                if not re.search(rf"\.visible\s+\.entry\s+{re.escape(entry_name)}\b", ptx_text):
+-                    raise AssertionError(f"{rel}: required entrypoint `{entry_name}` missing from compiled sm_121a PTX!")
++                if not re.search(
++                    rf"\.visible\s+\.entry\s+{re.escape(entry_name)}\b", ptx_text
++                ):
++                    raise AssertionError(
++                        f"{rel}: required entrypoint `{entry_name}` missing from compiled sm_121a PTX!"
++                    )
+ 
+             # 2. Assemble sm_121a SASS cubin with ptxas -v to inspect hardware stack & spill stats
+             cubin_cmd = [
+@@ -471,18 +515,26 @@ def verify_all_ptx_isa() -> list[KernelIsaProof]:
+                 "-o",
+                 str(cubin_out),
+             ]
+-            proc_cubin = subprocess.run(cubin_cmd, capture_output=True, text=True, check=False)
++            proc_cubin = subprocess.run(
++                cubin_cmd, capture_output=True, text=True, check=False
++            )
+             if proc_cubin.returncode != 0:
+-                raise AssertionError(f"SASS cubin compile failed for {rel}:\n{proc_cubin.stderr}")
++                raise AssertionError(
++                    f"SASS cubin compile failed for {rel}:\n{proc_cubin.stderr}"
++                )
+ 
+             spill_matches = SPILL_LINE_RE.findall(proc_cubin.stderr)
+             if not spill_matches:
+-                raise AssertionError(f"{rel}: ptxas -v emitted no entry function stats:\n{proc_cubin.stderr}")
++                raise AssertionError(
++                    f"{rel}: ptxas -v emitted no entry function stats:\n{proc_cubin.stderr}"
++                )
+ 
+             max_stack = max(int(m[0]) for m in spill_matches)
+             max_stores = max(int(m[1]) for m in spill_matches)
+             max_loads = max(int(m[2]) for m in spill_matches)
+-            if req_zero_spills and (max_stack != 0 or max_stores != 0 or max_loads != 0):
++            if req_zero_spills and (
++                max_stack != 0 or max_stores != 0 or max_loads != 0
++            ):
+                 raise AssertionError(
+                     f"{rel}: non-zero stack/spills on sm_121a SASS: stack={max_stack}, "
+                     f"spill_stores={max_stores}, spill_loads={max_loads}\n{proc_cubin.stderr}"
+@@ -497,7 +549,9 @@ def verify_all_ptx_isa() -> list[KernelIsaProof]:
+                 check=False,
+             )
+             if proc_sass.returncode != 0:
+-                raise AssertionError(f"cuobjdump --dump-sass failed for {rel}:\n{proc_sass.stderr}")
++                raise AssertionError(
++                    f"cuobjdump --dump-sass failed for {rel}:\n{proc_sass.stderr}"
++                )
+             odd_desc_hits = ODD_DESC_UR_SASS_RE.findall(proc_sass.stdout)
+             if odd_desc_hits:
+                 raise AssertionError(
+@@ -506,7 +560,9 @@ def verify_all_ptx_isa() -> list[KernelIsaProof]:
+                 )
+             cctl_rml2_sass_hits = len(CCTL_RML2_SASS_RE.findall(proc_sass.stdout))
+             if req_l2_discard and cctl_rml2_sass_hits == 0:
+-                raise AssertionError(f"{rel}: expected >0 CCTL.E.RML2 instructions in sm_121a SASS, found 0!")
++                raise AssertionError(
++                    f"{rel}: expected >0 CCTL.E.RML2 instructions in sm_121a SASS, found 0!"
++                )
+ 
+             results.append(
+                 KernelIsaProof(
+-- 
+2.56.1
+
